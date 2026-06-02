@@ -1,0 +1,45 @@
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Dependencies
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Build output
+dist/
+build/
+out/
+.next/
+.nuxt/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+*.swp
+*.swo
+
+# Claude Code — local only, never versioned
+CLAUDE.local.md
+.claude/settings.local.json
+.claude/agent-memory-local/*
+!.claude/agent-memory-local/.gitkeep
+
+# opencode — local, never versioned
+.opencode/agent-memory-local/*
+!.opencode/agent-memory-local/.gitkeep
+
+# HEC — harnesses gerados localmente
+/harness/
+/metrics/history.json
+
+# Logs
+*.log
+npm-debug.log*

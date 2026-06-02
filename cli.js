@@ -1,0 +1,655 @@
+#!/usr/bin/env node
+/**
+ * HEC CLI — Harness Engineering Creator v1.0.0
+ * Meta-harness for creating other harnesses with auto-configuration,
+ * model routing, and precision/cost/latency/ROI metrics.
+ */
+
+const path = require('path');
+const { execSync, spawn } = require('child_process');
+
+const metrics = require('./lib/metrics');
+const routing = require('./lib/routing');
+const models = require('./lib/models');
+const dashboard = require('./lib/dashboard');
+const optimize = require('./lib/optimize');
+const autoadjust = require('./lib/autoadjust');
+const VERSION = '1.0.0';
+
+// ---------------------------------------------------------------------------
+// HELP
+// ---------------------------------------------------------------------------
+function printHelp() {
+  console.log(`
+╔══════════════════════════════════════════════╗
+║   HEC — Harness Engineering Creator v${VERSION}   ║
+╚══════════════════════════════════════════════╝
+
+USO:
+  hec <comando> [opcoes]
+
+COMANDOS PRINCIPAIS:
+  init                  Inicializa HEC no diretorio atual
+  dashboard             Abre o dashboard no navegador
+  dashboard --generate  Regenera o dashboard HTML sem abrir
+
+  run <descricao>       Executa tarefa com roteamento inteligente
+    --model <id>        Forcar modelo especifico
+    --cat <categoria>   Forcar categoria (reasoning|code|creative|simple|analysis)
+    --dry-run           Mostra qual modelo seria usado sem executar
+
+  metrics               Exibe metricas resumidas no terminal
+
+GERENCIAMENTO DE HARNESSES:
+  new <nome>            Cria um novo harness em harness/<nome>/
+  list                  Lista harnesses criados
+
+MODELOS:
+  model list            Lista modelos disponiveis no host
+  model benchmark       Testa todos os modelos disponiveis (pode levar minutos)
+  model test <id>       Testa um modelo especifico
+
+OTIMIZACAO:
+  optimize              Gera recomendacoes de otimizacao de roteamento
+  report                Gera relatorio completo de ROI
+  autoadjust            Ajusta pesos de roteamento automaticamente (beta)
+    --force               Aplica pesos sem confirmacao
+    --status              Mostra estado atual dos pesos
+
+EXEMPLOS:
+  hec run "Refatorar funcao de login"
+  hec run "Calcular complexidade de algoritmo" --dry-run
+  hec run "Criar API REST" --cat code --model gemini-claude-sonnet-4-5
+  hec model list
+  hec model benchmark
+  hec optimize
+  hec dashboard --generate
+`);
+}
+
+// ---------------------------------------------------------------------------
+// INIT
+// ---------------------------------------------------------------------------
+function cmdInit() {
+  console.log('⚡ Inicializando HEC...');
+  const dirs = ['harness', 'dashboard', 'metrics', '.opencode/instructions/core', '.opencode/instructions/workflows', '.opencode/memory', '.opencode/specs'];
+  const created = [];
+  dirs.forEach(d => {
+    const p = path.join(__dirname, d);
+    if (!require('fs').existsSync(p)) {
+      require('fs').mkdirSync(p, { recursive: true });
+      created.push(d);
+    }
+  });
+  const metricsFile = path.join(__dirname, 'metrics', 'history.json');
+  if (!require('fs').existsSync(metricsFile)) {
+    metrics.save(metrics.load());
+    created.push('metrics/history.json');
+  }
+  if (created.length === 0) {
+    console.log('  Nada a criar — HEC ja esta inicializado.');
+  } else {
+    created.forEach(c => console.log(`  Criado: ${c}`));
+  }
+  console.log('✅ HEC inicializado com sucesso!');
+  console.log('  Execute: hec dashboard  (para abrir o dashboard)');
+  console.log('  Execute: hec run "descricao da tarefa"  (para testar roteamento)');
+}
+
+// ---------------------------------------------------------------------------
+// DASHBOARD
+// ---------------------------------------------------------------------------
+function cmdDashboard(options = {}) {
+  if (options.generate) {
+    const file = dashboard.generate();
+    console.log(`✅ Dashboard regenerado: ${file}`);
+    return;
+  }
+  const file = dashboard.generate();
+  console.log(`📊 Abrindo dashboard: ${file}`);
+  try {
+    execSync(`start "" "${file}"`, { shell: true });
+    console.log('✅ Dashboard aberto no navegador');
+  } catch {
+    console.log(`📁 Abra manualmente: ${file}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// RUN
+// ---------------------------------------------------------------------------
+async function cmdRun(description, options = {}) {
+  if (!description) {
+    console.error('❌ Uso: hec run <descricao da tarefa>');
+    process.exit(1);
+  }
+
+  // Classify and select model
+  const routingResult = routing.selectModel(description, options);
+  const selectedModel = options.model || routingResult.model;
+
+  if (options.dryRun) {
+    console.log('\n🔍 DRY RUN — Nenhuma execucao realizada');
+    console.log('═══════════════════════════════════════');
+    console.log(`  Tarefa:       ${description}`);
+    console.log(`  Categoria:    ${routingResult.category}`);
+    console.log(`  Modelo selecionado: ${selectedModel}`);
+    console.log(`  Score:        ${(routingResult.score * 100).toFixed(1)}%`);
+    console.log(`  Raciocinio:   ${routingResult.reasoning}`);
+    console.log('');
+    console.log('  Top 5 candidatos:');
+    routingResult.candidates.forEach((c, i) => {
+      console.log(`    ${i + 1}. ${c.name} (score: ${(c.score * 100).toFixed(1)}%)`);
+    });
+    return;
+  }
+
+  console.log('\n🚀 EXECUTANDO TAREFA');
+  console.log('═══════════════════════════════════════');
+  console.log(`  Descricao:    ${description}`);
+  console.log(`  Categoria:    ${routingResult.category}`);
+  console.log(`  Modelo:       ${selectedModel}`);
+  console.log(`  Score:        ${(routingResult.score * 100).toFixed(1)}%`);
+  console.log('───────────────────────────────────────');
+
+  // Call ProxyPal API
+  const startTime = Date.now();
+  try {
+    const result = await callProxyPal(selectedModel, description);
+    const latencyMs = Date.now() - startTime;
+
+    console.log(`  Status:       ${result.success ? '✅ Sucesso' : '❌ Falha'}`);
+    console.log(`  Latencia:     ${latencyMs}ms`);
+    if (result.tokens) console.log(`  Tokens:       ${result.tokens.in || 0} in / ${result.tokens.out || 0} out`);
+
+    // Calculate estimated cost
+    const modelCaps = require('./lib/routing').getModelCatalog().find(m => m.name === selectedModel);
+    const costPer1k = modelCaps ? modelCaps.costPer1kTokens : 0.003;
+    const estimatedCost = ((result.tokens?.in || 0) + (result.tokens?.out || 0)) / 1000 * costPer1k;
+
+    // Calculate precision estimate (based on model's historical performance or reasoning capability)
+    const modelHistory = metrics.getModelSummary(selectedModel);
+    let precision = 0.85; // Default
+    if (modelHistory && modelHistory.precision.length > 0) {
+      precision = modelHistory.precision.reduce((s, v) => s + v, 0) / modelHistory.precision.length;
+    } else if (modelCaps && modelCaps.reasoning) {
+      precision = 0.9;
+    }
+
+    // Record metrics
+    const taskId = metrics.record({
+      taskDescription: description,
+      category: routingResult.category,
+      model: selectedModel,
+      precision: result.success ? precision : Math.max(precision - 0.3, 0.1),
+      cost: estimatedCost,
+      latencyMs,
+      tokensIn: result.tokens?.in || 0,
+      tokensOut: result.tokens?.out || 0,
+      passed: result.success,
+      routingScore: routingResult.score
+    });
+
+    console.log(`  Task ID:      ${taskId}`);
+    console.log(`  Custo estim.: $${estimatedCost.toFixed(6)}`);
+
+    // Show response preview
+    if (result.content) {
+      const preview = result.content.substring(0, 200);
+      console.log(`\n  Resposta (preview):\n  ${preview}`);
+    }
+    console.log('═══════════════════════════════════════\n');
+
+  } catch (err) {
+    const latencyMs = Date.now() - startTime;
+    console.error(`  ❌ Erro: ${err.message}`);
+
+    metrics.record({
+      taskDescription: description,
+      category: routingResult.category,
+      model: selectedModel,
+      precision: 0,
+      cost: 0,
+      latencyMs,
+      tokensIn: 0,
+      tokensOut: 0,
+      passed: false,
+      error: err.message,
+      routingScore: routingResult.score
+    });
+  }
+}
+
+function callProxyPal(model, prompt) {
+  return new Promise((resolve, reject) => {
+    const http = require('http');
+    const payload = JSON.stringify({
+      model,
+      messages: [
+        { role: 'system', content: 'Voce e um engenheiro de software senior. Responda de forma concisa e direta.' },
+        { role: 'user', content: prompt }
+      ],
+      max_tokens: 4096,
+      temperature: 0.3
+    });
+
+    const options = {
+      hostname: '127.0.0.1',
+      port: 8317,
+      path: '/v1/chat/completions',
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      },
+      timeout: 60000
+    };
+
+    const req = http.request(options, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(data);
+          if (parsed.error) {
+            reject(new Error(parsed.error.message || parsed.error));
+            return;
+          }
+          resolve({
+            success: true,
+            content: parsed.choices?.[0]?.message?.content || '',
+            tokens: {
+              in: parsed.usage?.prompt_tokens || 0,
+              out: parsed.usage?.completion_tokens || 0
+            },
+            model: parsed.model,
+            raw: parsed
+          });
+        } catch (e) {
+          reject(new Error(`Falha ao parsear resposta: ${e.message}`));
+        }
+      });
+    });
+
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('Timeout (60s)')); });
+    req.write(payload);
+    req.end();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// METRICS
+// ---------------------------------------------------------------------------
+function cmdMetrics() {
+  const summary = metrics.getSummary();
+  const models = metrics.getModelSummary();
+
+  console.log('\n📊 METRICAS HEC');
+  console.log('═══════════════════════════════════════');
+  console.log(`  Total de tasks:     ${summary.totalTasks}`);
+  if (summary.totalTasks === 0) {
+    console.log('  Nenhum dado ainda. Execute "hec run <tarefa>".');
+    return;
+  }
+  console.log(`  Precisao media:     ${(summary.avgPrecision * 100).toFixed(1)}%`);
+  console.log(`  Custo total:        $${summary.totalCost.toFixed(4)}`);
+  console.log(`  Latencia media:     ${summary.avgLatency.toFixed(0)}ms`);
+  console.log(`  Taxa de sucesso:    ${(summary.passRate * 100).toFixed(1)}%`);
+  console.log('───────────────────────────────────────');
+  console.log('  POR MODELO:');
+  Object.entries(models)
+    .sort((a, b) => {
+      const ap = a[1].precision.reduce((s, v) => s + v, 0) / a[1].precision.length;
+      const bp = b[1].precision.reduce((s, v) => s + v, 0) / b[1].precision.length;
+      return bp - ap;
+    })
+    .forEach(([name, data]) => {
+      const p = (data.precision.reduce((s, v) => s + v, 0) / data.precision.length * 100).toFixed(1);
+      const c = data.cost.reduce((s, v) => s + v, 0).toFixed(4);
+      const l = (data.latency.reduce((s, v) => s + v, 0) / data.latency.length).toFixed(0);
+      const r = data.count > 0 ? ((data.passed / data.count) * 100).toFixed(1) : '0.0';
+      console.log(`    ${name}: ${p}% precisao, $${c} custo, ${l}ms lat., ${data.count} tasks, ${r}% sucesso`);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// NEW HARNESS
+// ---------------------------------------------------------------------------
+function cmdNew(name) {
+  if (!name) {
+    console.error('❌ Uso: hec new <nome-do-harness>');
+    process.exit(1);
+  }
+  const fs = require('fs');
+  const harnessPath = path.join(__dirname, 'harness', name);
+  if (fs.existsSync(harnessPath)) {
+    console.error(`❌ Harness "${name}" ja existe.`);
+    process.exit(1);
+  }
+
+  const dirs = [
+    '.opencode/instructions/core', '.opencode/instructions/workflows',
+    '.opencode/memory', '.opencode/specs'
+  ];
+  dirs.forEach(d => fs.mkdirSync(path.join(harnessPath, d), { recursive: true }));
+
+  fs.writeFileSync(path.join(harnessPath, 'opencode.json'), JSON.stringify({
+    name, version: '1.0.0',
+    description: `Harness criado pelo HEC`,
+    instructions: ['../AGENTS.md', './instructions/core/*.md', './instructions/workflows/*.md'],
+    tools: { bash: true, read: true, write: true, edit: true, glob: true, grep: true, webfetch: true, task: true }
+  }, null, 2));
+
+  fs.writeFileSync(path.join(harnessPath, 'AGENTS.md'),
+    `# ${name}\n\n> Harness criado pelo Harness Engineering Creator (HEC)\n\n## Contexto\n\nEste harness foi gerado automaticamente pelo HEC.\n\n- Criado em: ${new Date().toISOString()}\n- Versao: 1.0.0\n`);
+
+  // Create initial SKILL.md for the harness
+  fs.writeFileSync(path.join(harnessPath, '.opencode', 'instructions', 'core', 'context.md'),
+    `# ${name} — Contexto\n\nHarness gerado pelo HEC para fins de ${name}.\n`);
+
+  console.log(`✅ Harness "${name}" criado em: harness/${name}/`);
+}
+
+// ---------------------------------------------------------------------------
+// LIST
+// ---------------------------------------------------------------------------
+function cmdList() {
+  const fs = require('fs');
+  const dir = path.join(__dirname, 'harness');
+  if (!fs.existsSync(dir)) {
+    console.log('Nenhum harness criado ainda. Use: hec new <nome>');
+    return;
+  }
+  const items = fs.readdirSync(dir).filter(f => fs.statSync(path.join(dir, f)).isDirectory());
+  if (items.length === 0) {
+    console.log('Nenhum harness criado ainda. Use: hec new <nome>');
+    return;
+  }
+  console.log('\n📦 HARNESSES CRIADOS:');
+  items.forEach(item => {
+    const cfg = path.join(dir, item, 'opencode.json');
+    let ver = '';
+    if (fs.existsSync(cfg)) {
+      try { ver = 'v' + JSON.parse(fs.readFileSync(cfg, 'utf-8')).version; } catch {}
+    }
+    console.log(`  \u2022 ${item} ${ver}`);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// MODEL COMMANDS
+// ---------------------------------------------------------------------------
+async function cmdModelList() {
+  console.log('\n🔍 Detectando modelos disponiveis...');
+  const available = await models.detectAvailableModels();
+  const catalog = routing.getModelCatalog();
+
+  if (available.length === 0) {
+    console.log('  Nenhum modelo detectado via ProxyPal.');
+    console.log('  Verifique se o ProxyPal esta rodando em http://127.0.0.1:8317');
+    console.log('\n  Catalogo de modelos conhecidos:');
+    catalog.forEach(m => {
+      console.log(`    \u2022 ${m.name} (${m.contextLabel}, ${m.reasoning ? 'com raciocinio' : 'sem raciocinio'}, $${m.costPer1kTokens}/1k tokens)`);
+    });
+    return;
+  }
+
+  console.log(`\n  Modelos detectados (${available.length}):`);
+  available.forEach(m => {
+    const info = catalog.find(c => c.name === m.id);
+    const suffix = info ? ` | ${info.contextLabel} | $${info.costPer1kTokens}/1k | ${info.reasoning ? '🧠 raciocinio' : '⚡ rapido'}` : '';
+    console.log(`    \u2022 ${m.id}${suffix}`);
+  });
+}
+
+async function cmdModelTest(modelId) {
+  if (!modelId) {
+    console.error('❌ Uso: hec model test <model-id>');
+    console.log('  Exemplo: hec model test gemini-2.5-flash');
+    process.exit(1);
+  }
+  console.log(`\n🧪 Testando modelo: ${modelId}`);
+  console.log('───────────────────────────────────────');
+  const result = await models.benchmarkModel(modelId, 30000);
+  console.log(`  Status:   ${result.success ? '✅ OK' : '❌ Falha'}`);
+  console.log(`  Latencia: ${result.latencyMs}ms`);
+  console.log(`  Tokens:   ${result.tokensIn} in / ${result.tokensOut} out`);
+  if (result.error) console.log(`  Erro:     ${result.error}`);
+}
+
+async function cmdModelBenchmark() {
+  console.log('\n🧪 Benchmark de modelos (isso pode levar varios minutos)...');
+  console.log('  Testando ate 3 modelos simultaneamente...\n');
+  const results = await models.benchmarkAllModels(3);
+
+  console.log('═══════════════════════════════════════');
+  console.log('  RESULTADOS DO BENCHMARK');
+  console.log('═══════════════════════════════════════');
+
+  const successful = results.filter(r => r.success).sort((a, b) => a.latencyMs - b.latencyMs);
+  const failed = results.filter(r => !r.success);
+
+  successful.forEach(r => {
+    console.log(`  ✅ ${r.model}`);
+    console.log(`     Latencia: ${r.latencyMs}ms | Tokens: ${r.tokensIn}/${r.tokensOut}`);
+  });
+
+  if (failed.length > 0) {
+    console.log('\n  ❌ Falhas:');
+    failed.forEach(r => console.log(`     ${r.model}: ${r.error || 'sem resposta'}`));
+  }
+
+  console.log(`\n  Total: ${results.length} modelos (${successful.length} OK, ${failed.length} falhas)`);
+}
+
+// ---------------------------------------------------------------------------
+// OPTIMIZE & REPORT
+// ---------------------------------------------------------------------------
+function cmdOptimize() {
+  const recommendations = optimize.getRecommendations();
+  const models = metrics.getModelSummary();
+
+  console.log('\n🔧 RECOMENDACOES DE OTIMIZACAO');
+  console.log('═══════════════════════════════════════');
+
+  if (!recommendations.ready) {
+    console.log(`  ${recommendations.message}`);
+    return;
+  }
+
+  if (recommendations.recommendations.length === 0) {
+    console.log('  Nenhuma recomendacao disponivel ainda.');
+    console.log('  Execute mais tarefas para gerar dados.');
+    return;
+  }
+
+  console.log('  Melhores modelos por categoria:');
+  recommendations.recommendations.forEach(r => {
+    const imp = r.vsDefault ? ((r.vsDefault.improvement) * 100).toFixed(1) : 'N/A';
+    console.log(`\n    📂 ${r.category} — ${r.description}`);
+    console.log(`       Recomendado: ${r.recommendedModel} (score: ${(r.score * 100).toFixed(1)}%)`);
+    console.log(`       Precisao:    ${(r.precision * 100).toFixed(1)}%`);
+    console.log(`       Custo med:   $${r.avgCost.toFixed(4)}`);
+    console.log(`       Latencia:    ${r.avgLatency.toFixed(0)}ms`);
+    console.log(`       Tasks analisadas: ${r.tasksAnalyzed}`);
+    if (r.vsDefault) {
+      console.log(`       Vs padrao (${r.vsDefault.defaultModel}): ${imp}% de melhoria`);
+    }
+  });
+}
+
+function cmdReport() {
+  const report = optimize.generateReport();
+
+  console.log('\n📋 RELATORIO COMPLETO HEC');
+  console.log('═══════════════════════════════════════');
+
+  if (!report.summary || report.summary.totalTasks === 0) {
+    console.log('  Nenhum dado disponivel. Execute tarefas primeiro.');
+    return;
+  }
+
+  console.log(`  Gerado em:    ${new Date(report.generatedAt).toLocaleString('pt-BR')}`);
+  console.log('');
+  console.log('  📊 RESUMO GERAL');
+  console.log(`  Total tasks:  ${report.summary.totalTasks}`);
+  console.log(`  Precisao:     ${(report.summary.avgPrecision * 100).toFixed(1)}%`);
+  console.log(`  Custo total:  $${report.summary.totalCost.toFixed(4)}`);
+  console.log(`  Latencia med: ${report.summary.avgLatency.toFixed(0)}ms`);
+  console.log(`  Sucesso:      ${(report.summary.passRate * 100).toFixed(1)}%`);
+  console.log('');
+
+  if (report.modelStats.length > 0) {
+    console.log('  🏆 RANKING DE MODELOS');
+    report.modelStats.forEach((m, i) => {
+      console.log(`  ${i + 1}. ${m.name} — ${(m.avgPrecision * 100).toFixed(1)}% | $${m.totalCost.toFixed(4)} | ${m.avgLatency.toFixed(0)}ms | ${m.count} tasks`);
+    });
+  }
+
+  if (report.projectedROI) {
+    console.log('');
+    console.log('  💰 PROJECAO DE ROI');
+    console.log(`  Taxa de sucesso atual: ${report.projectedROI.currentPassRate}`);
+    console.log(`  Melhor modelo:         ${report.projectedROI.bestModel}`);
+    console.log(`  Economia estimada:     ${report.projectedROI.estimatedSavings}`);
+    console.log(`  Sugestao:              ${report.projectedROI.suggestion}`);
+  }
+
+  if (report.recommendations.ready && report.recommendations.recommendations.length > 0) {
+    console.log('');
+    console.log('  🔧 RECOMENDACOES');
+    report.recommendations.recommendations.forEach(r => {
+      console.log(`  • ${r.category}: use ${r.recommendedModel} (score: ${(r.score * 100).toFixed(1)}%)`);
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AUTO-ADJUST
+// ---------------------------------------------------------------------------
+function cmdAutoAdjust(options = {}) {
+  if (options.status) {
+    const status = autoadjust.getStatus();
+    console.log('\n⚙️  AUTO-ADJUST — STATUS DOS PESOS');
+    console.log('═══════════════════════════════════════');
+    if (status.totalOverrides === 0) {
+      console.log('  Nenhum override ativo. Todos os pesos sao os defaults.');
+    } else {
+      console.log(`  ${status.totalOverrides} override(s) ativo(s) em:`);
+      status.overrides.forEach(o => {
+        const w = o.weight;
+        console.log(`    📂 ${o.category}: precision=${w.precision}, cost=${w.cost}, latency=${w.latency}`);
+        if (o.changed.length > 0) {
+          console.log(`       Alterado: ${o.changed.join(', ')}`);
+        }
+      });
+    }
+    console.log(`  Config: ${status.configFile}`);
+    return;
+  }
+
+  console.log('\n📊 AUTO-ADJUST — ANALISANDO DADOS HISTORICOS');
+  console.log('═══════════════════════════════════════');
+  const analysis = autoadjust.analyzeWeights();
+
+  console.log(`  Total de tarefas analisadas: ${analysis.totalTasksAnalyzed}`);
+  console.log('');
+
+  if (!analysis.ready) {
+    console.log('  Nao ha dados suficientes para ajuste.');
+    console.log('  Execute mais tarefas com "hec run" primeiro.');
+    return;
+  }
+
+  analysis.recommendations.forEach(r => {
+    if (!r.ready) {
+      console.log(`  ⏸️  ${r.category}: ${r.message}`);
+      return;
+    }
+    console.log(`  📂 ${r.category} (${r.tasksAnalyzed} tasks, ${r.modelsUsed} modelos)`);
+    console.log(`     Atual:   p=${r.currentWeight.precision} c=${r.currentWeight.cost} l=${r.currentWeight.latency}`);
+    console.log(`     Recom.:  p=${r.recommendedWeight.precision} c=${r.recommendedWeight.cost} l=${r.recommendedWeight.latency}`);
+    console.log(`     Motivo:  ${r.reasoning}`);
+    if (r.changed) {
+      console.log(`     ✅ Peso alterado`);
+    } else {
+      console.log(`     ➖ Peso ja otimizado`);
+    }
+    console.log('');
+  });
+
+  if (!analysis.hasChanges) {
+    console.log('  Nenhuma alteracao necessaria — pesos ja estao otimizados.');
+    return;
+  }
+
+  if (options.force) {
+    const result = autoadjust.applyWeights(analysis.weightsChanged);
+    console.log(`✅ ${result.count} peso(s) aplicado(s) em: ${result.savedTo}`);
+    console.log('   Execute "hec dashboard" para ver o dashboard atualizado.');
+  } else {
+    console.log('  Para aplicar os pesos recomendados, execute:');
+    console.log('    hec autoadjust --force');
+    console.log('  Ou analise manualmente antes de aplicar.');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MAIN
+// ---------------------------------------------------------------------------
+async function main() {
+  const cmd = process.argv[2];
+  const arg = process.argv[3];
+  const arg2 = process.argv[4];
+
+  switch (cmd) {
+    case 'init': cmdInit(); break;
+
+    case 'dashboard':
+      cmdDashboard({ generate: arg === '--generate', open: arg !== '--generate' });
+      break;
+
+    case 'run':
+      await cmdRun(arg, {
+        model: process.argv.find(a => a.startsWith('--model='))?.split('=')[1] || process.argv.find((a, i) => a === '--model' && process.argv[i + 1]) ? process.argv[process.argv.indexOf('--model') + 1] : null,
+        dryRun: process.argv.includes('--dry-run'),
+        excludeModels: null
+      });
+      break;
+
+    case 'metrics': cmdMetrics(); break;
+
+    case 'new': cmdNew(arg); break;
+
+    case 'list': cmdList(); break;
+
+    case 'model':
+      switch (arg) {
+        case 'list': await cmdModelList(); break;
+        case 'test': await cmdModelTest(arg2); break;
+        case 'benchmark': await cmdModelBenchmark(); break;
+        default: console.log('Uso: hec model list|test <id>|benchmark');
+      }
+      break;
+
+    case 'optimize': cmdOptimize(); break;
+
+    case 'report': cmdReport(); break;
+
+    case 'autoadjust':
+      cmdAutoAdjust({
+        force: process.argv.includes('--force'),
+        status: process.argv.includes('--status')
+      });
+      break;
+
+    case 'help':
+    default: printHelp();
+  }
+}
+
+main().catch(err => {
+  console.error('Erro:', err.message);
+  process.exit(1);
+});

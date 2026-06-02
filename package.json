@@ -1,0 +1,25 @@
+{
+  "name": "harness-engineering-creator",
+  "version": "1.0.0",
+  "private": true,
+  "description": "HEC - Harness Engineering Creator: meta-harness for creating other harnesses with auto-configuration, model routing, and precision/cost/latency/ROI metrics",
+  "bin": {
+    "hec": "./cli.js"
+  },
+  "scripts": {
+    "hec:init": "node cli.js init",
+    "hec:dashboard": "node cli.js dashboard",
+    "hec:metrics": "node cli.js metrics",
+    "test": "node --test test/*.test.js",
+    "test:watch": "node --test --watch test/*.test.js"
+  },
+  "keywords": [
+    "harness",
+    "meta-harness",
+    "opencode",
+    "mcp",
+    "model-routing",
+    "ai"
+  ],
+  "license": "MIT"
+}

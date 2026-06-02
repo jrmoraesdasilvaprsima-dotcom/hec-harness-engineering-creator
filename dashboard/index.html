@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HEC - Harness Engineering Creator</title>
+<style>
+  :root {
+    --bg: #0f172a; --surface: #1e293b; --surface2: #334155;
+    --text: #f1f5f9; --muted: #94a3b8; --accent: #3b82f6;
+    --success: #22c55e; --warn: #eab308; --danger: #ef4444;
+    --radius: 12px;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); padding: 2rem;
+    line-height: 1.6;
+  }
+  .container { max-width: 1200px; margin: 0 auto; }
+  header {
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 2rem; padding-bottom: 1rem;
+    border-bottom: 1px solid var(--surface2);
+  }
+  header h1 { font-size: 1.5rem; color: var(--accent); }
+  header span { color: var(--muted); font-size: 0.875rem; }
+  .status-bar {
+    display: flex; gap: 1rem; margin-bottom: 2rem;
+    padding: 1rem; background: var(--surface); border-radius: var(--radius);
+  }
+  .status-item { flex: 1; text-align: center; }
+  .status-value { font-size: 1.75rem; font-weight: 700; }
+  .status-label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; margin-bottom: 2rem; }
+  .card {
+    background: var(--surface); border-radius: var(--radius); padding: 1.5rem;
+  }
+  .card h2 { font-size: 1rem; margin-bottom: 1rem; color: var(--accent); }
+  table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+  th { text-align: left; color: var(--muted); padding: 0.5rem; border-bottom: 1px solid var(--surface2); font-weight: 500; }
+  td { padding: 0.5rem; border-bottom: 1px solid var(--surface2); }
+  .tag {
+    display: inline-block; padding: 0.125rem 0.5rem; border-radius: 4px;
+    font-size: 0.7rem; font-weight: 600;
+  }
+  .tag-reasoning { background: #3b0764; color: #d8b4fe; }
+  .tag-code { background: #1e3a5f; color: #93c5fd; }
+  .tag-creative { background: #14532d; color: #86efac; }
+  .tag-simple { background: #422006; color: #fde68a; }
+  .tag-analysis { background: #1c1917; color: #a8a29e; }
+  .tag-other { background: #1e293b; color: #94a3b8; }
+  code { background: var(--surface2); padding: 0.125rem 0.375rem; border-radius: 4px; font-size: 0.8rem; }
+  footer { text-align: center; color: var(--muted); font-size: 0.75rem; margin-top: 3rem; }
+  .empty { text-align: center; padding: 2rem 1rem; color: var(--muted); }
+  .bar-chart { margin-top: 1rem; }
+  .bar-row { display: flex; align-items: center; margin-bottom: 0.5rem; }
+  .bar-label { width: 140px; font-size: 0.75rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar-track { flex: 1; height: 16px; background: var(--surface2); border-radius: 4px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), #6366f1); border-radius: 4px; }
+  .bar-value { width: 60px; text-align: right; font-size: 0.75rem; }
+  @media (max-width: 768px) { .grid { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>⚡ Harness Engineering Creator</h1>
+      <span>Meta-harness · Model Routing · Precision/Cost/Latency/ROI</span>
+    </div>
+    <div style="font-size:0.75rem;color:var(--muted)">gerado em 02/06/2026, 03:14:47</div>
+  </header>
+
+  <div class="status-bar">
+    <div class="status-item"><div class="status-value" style="color:var(--success)">90.4%</div><div class="status-label">Precisao Media</div></div>
+    <div class="status-item"><div class="status-value" style="color:var(--warn)">$0.0530</div><div class="status-label">Custo Total</div></div>
+    <div class="status-item"><div class="status-value">4425ms</div><div class="status-label">Latencia Media</div></div>
+    <div class="status-item"><div class="status-value" style="color:var(--success)">8</div><div class="status-label">Total de Tasks</div></div>
+    <div class="status-item"><div class="status-value" style="color:var(--success)">Excelente</div><div class="status-label">ROI Score</div></div>
+  </div>
+
+  <div class="grid">
+    <div class="card"><h2>Precisao por Modelo</h2><div class="bar-chart"><div class="bar-row"><div class="bar-label">model-a</div><div class="bar-track"><div class="bar-fill" style="width:94.7%"></div></div><div class="bar-value">94.7%</div></div>
+        <div class="bar-row"><div class="bar-label">model-b</div><div class="bar-track"><div class="bar-fill" style="width:77.5%"></div></div><div class="bar-value">77.5%</div></div></div></div>
+    <div class="card"><h2>Categorias</h2>
+      <table><tr><th>Categoria</th><th>Precisao</th><th>Tasks</th><th>Modelo Padrao</th></tr><tr><td><span class="tag tag-reasoning">reasoning</span> Matematica, logica, debugging complexo</td><td>97.0%</td><td>3</td><td><code>gemini-claude-opus-4-5-thinking</code></td></tr>
+          <tr><td><span class="tag tag-code">code</span> Geracao, refatoracao, revisao de codigo</td><td>86.4%</td><td>5</td><td><code>gemini-claude-sonnet-4-5</code></td></tr>
+          <tr><td><span class="tag tag-creative">creative</span> Escrita, brainstorming, UI/UX</td><td>—%</td><td>0</td><td><code>gemini-2.5-flash</code></td></tr>
+          <tr><td><span class="tag tag-simple">simple</span> Formatacao, busca, comandos basicos</td><td>—%</td><td>0</td><td><code>qwen3-coder-flash</code></td></tr>
+          <tr><td><span class="tag tag-analysis">analysis</span> Analise de dados, logs, documentacao longa</td><td>—%</td><td>0</td><td><code>gemini-2.5-pro</code></td></tr>
+          </table>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom:2rem">
+    <h2>Desempenho por Modelo</h2>
+<table>
+      <tr><th>Modelo</th><th>Precisao</th><th>Custo Medio</th><th>Latencia</th><th>Tasks</th><th>Sucesso</th></tr>
+      <tr><td>model-a</td><td>94.7%</td><td>$0.0085</td><td>5617ms</td><td>6</td><td>100.0%</td></tr>
+          <tr><td>model-b</td><td>77.5%</td><td>$0.0010</td><td>850ms</td><td>2</td><td>100.0%</td></tr>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>Historico Recente (ultimas 8)</h2>
+<table>
+      <tr><th>Data</th><th>Tarefa</th><th>Categoria</th><th>Modelo</th><th>Precisao</th><th>Custo</th><th>Latencia</th><th>Status</th></tr>
+      <tr><td>02/06/2026, 03:14:46</td><td></td><td><span class="tag tag-reasoning">reasoning</span></td><td>model-a</td><td>97.0%</td><td>$0.0140</td><td>9000ms</td><td><span style="color:var(--success)">OK</span></td></tr>
+          <tr><td>02/06/2026, 03:14:46</td><td></td><td><span class="tag tag-reasoning">reasoning</span></td><td>model-a</td><td>96.0%</td><td>$0.0120</td><td>8000ms</td><td><span style="color:var(--success)">OK</span></td></tr>
+          <tr><td>02/06/2026, 03:14:46</td><td></td><td><span class="tag tag-reasoning">reasoning</span></td><td>model-a</td><td>98.0%</td><td>$0.0150</td><td>10000ms</td><td><span style="color:var(--success)">OK</span></td></tr>
+          <tr><td>02/06/2026, 03:14:46</td><td></td><td><span class="tag tag-code">code</span></td><td>model-b</td><td>75.0%</td><td>$0.0010</td><td>900ms</td><td><span style="color:var(--success)">OK</span></td></tr>
+          <tr><td>02/06/2026, 03:14:46</td><td></td><td><span class="tag tag-code">code</span></td><td>model-b</td><td>80.0%</td><td>$0.0010</td><td>800ms</td><td><span style="color:var(--success)">OK</span></td></tr>
+          <tr><td>02/06/2026, 03:14:46</td><td></td><td><span class="tag tag-code">code</span></td><td>model-a</td><td>90.0%</td><td>$0.0030</td><td>2200ms</td><td><span style="color:var(--success)">OK</span></td></tr>
+          <tr><td>02/06/2026, 03:14:46</td><td></td><td><span class="tag tag-code">code</span></td><td>model-a</td><td>92.0%</td><td>$0.0040</td><td>2500ms</td><td><span style="color:var(--success)">OK</span></td></tr>
+          <tr><td>02/06/2026, 03:14:46</td><td></td><td><span class="tag tag-code">code</span></td><td>model-a</td><td>95.0%</td><td>$0.0030</td><td>2000ms</td><td><span style="color:var(--success)">OK</span></td></tr>
+    </table>
+  </div>
+
+  <footer>
+    HEC v1.0.0 · Harness Engineering Creator · Dados salvos em <code>metrics/history.json</code>
+  </footer>
+</div>
+</body>
+</html>
