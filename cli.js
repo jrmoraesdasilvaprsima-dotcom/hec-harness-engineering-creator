@@ -12,6 +12,8 @@ const metrics = require('./lib/metrics');
 const routing = require('./lib/routing');
 const models = require('./lib/models');
 const modality = require('./lib/modality');
+const cache = require('./lib/cache');
+const alerts = require('./lib/alerts');
 const dashboard = require('./lib/dashboard');
 const optimize = require('./lib/optimize');
 const autoadjust = require('./lib/autoadjust');
@@ -44,6 +46,10 @@ COMANDOS PRINCIPAIS:
   modality <descricao>  Classifica a modalidade de um pedido (sem executar)
 
   metrics               Exibe metricas resumidas no terminal
+
+CONTINGENCIA:
+  modality status       Probe real: online/standby por modalidade
+  docs/RUNBOOK.md       Plano de contingencia (o que fazer se o gateway/modelo cair)
 
 GERENCIAMENTO DE HARNESSES:
   new <nome>            Cria um novo harness em harness/<nome>/
@@ -129,6 +135,10 @@ async function cmdRun(description, options = {}) {
     process.exit(1);
   }
 
+  // ── G9: timings por fase (classify → select → call → record) ──────────────
+  const t0 = Date.now();
+  const timings = { classifyMs: 0, selectMs: 0, callMs: 0, recordMs: 0 };
+
   // ── Fase 1 (multi-modalidade): detecta a modalidade do pedido ──────────────
   const mod = modality.classifyModality(description);
   if (!modality.isChat(mod.modality)) {
@@ -142,8 +152,24 @@ async function cmdRun(description, options = {}) {
   if (process.env.HEC_USE_COMBOS === '1' && !options.model) {
     options.useCombos = true;
   }
+
+  // ── G4: roteamento semântico — reclassifica via LLM quando keyword tem baixa confiança ──
+  let routingSource = 'keyword';
+  if (require('./lib/semantic').isEnabled() && !options.model) {
+    const conf = routing.classifyTaskWithConfidence(description);
+    if (conf.confidence < 1) {
+      const semanticResult = await require('./lib/semantic').classifySemantic(description);
+      if (semanticResult && semanticResult.category) {
+        options._forcedCategory = semanticResult.category;
+        routingSource = 'semantic';
+      }
+    }
+  }
+
   const routingResult = routing.selectModel(description, options);
   const selectedModel = options.model || routingResult.model;
+  timings.classifyMs = Date.now() - t0;
+  timings.selectMs = 0; // selectModel é síncrono e desprezível; mantido para rastreabilidade
 
   if (options.dryRun) {
     console.log('\n🔍 DRY RUN — Nenhuma execucao realizada');
@@ -169,23 +195,62 @@ async function cmdRun(description, options = {}) {
   console.log(`  Score:        ${(routingResult.score * 100).toFixed(1)}%`);
   console.log('───────────────────────────────────────');
 
-  // Call ProxyPal API
+  // ── G1: fallback automático — tenta a cadeia [selecionado, candidatos, fallbackModel] ──
+  const maxFallback = parseInt(process.env.HEC_MAX_FALLBACK || '3', 10);
+  const fallbackInfo = routing.getFallbackChain(description, options);
+  const chain = fallbackInfo.chain.slice(0, Math.max(1, maxFallback));
+
+  let successResult = null;
+  let lastError = null;
+  let attempts = 0;
+  let cacheHit = false;
   const startTime = Date.now();
-  try {
-    const result = await callProxyPal(selectedModel, description);
-    const latencyMs = Date.now() - startTime;
+
+  for (const candidateModel of chain) {
+    attempts++;
+    if (attempts > 1) {
+      console.log(`  ↻ Fallback para: ${candidateModel} (tentativa ${attempts}/${chain.length})`);
+    }
+    // ── G5: cache por hash exato (modalidade chat + modelo + prompt) ──
+    const hit = cache.get('chat', candidateModel, description);
+    if (hit) {
+      successResult = { result: { success: true, content: hit.response, tokens: null, model: candidateModel }, model: candidateModel, fromCache: true };
+      cacheHit = true;
+      console.log(`  ⚡ Cache hit (${candidateModel}, ${(hit.ageMs / 1000).toFixed(0)}s atrás)`);
+      break;
+    }
+    try {
+      const result = await callProxyPal(candidateModel, description);
+      cache.set('chat', candidateModel, description, result.content || '');
+      successResult = { result, model: candidateModel };
+      break;
+    } catch (err) {
+      lastError = err;
+      if (attempts > 1 || chain.length > 1) {
+        console.error(`  ⚠ ${candidateModel} falhou: ${err.message.substring(0, 120)}`);
+      }
+    }
+  }
+
+  const latencyMs = Date.now() - startTime;
+  timings.callMs = latencyMs;
+
+  if (successResult) {
+    const { result } = successResult;
+    const usedModel = successResult.model;
 
     console.log(`  Status:       ${result.success ? '✅ Sucesso' : '❌ Falha'}`);
     console.log(`  Latencia:     ${latencyMs}ms`);
+    if (cacheHit) console.log(`  Fonte:        cache (custo $0)`);
     if (result.tokens) console.log(`  Tokens:       ${result.tokens.in || 0} in / ${result.tokens.out || 0} out`);
 
-    // Calculate estimated cost
-    const modelCaps = require('./lib/routing').getModelCatalog().find(m => m.name === selectedModel);
+    // Calculate estimated cost (0 se veio do cache)
+    const modelCaps = require('./lib/routing').getModelCatalog().find(m => m.name === usedModel);
     const costPer1k = modelCaps ? modelCaps.costPer1kTokens : 0.003;
-    const estimatedCost = ((result.tokens?.in || 0) + (result.tokens?.out || 0)) / 1000 * costPer1k;
+    const estimatedCost = cacheHit ? 0 : ((result.tokens?.in || 0) + (result.tokens?.out || 0)) / 1000 * costPer1k;
 
     // Calculate precision estimate (based on model's historical performance or reasoning capability)
-    const modelHistory = metrics.getModelSummary(selectedModel);
+    const modelHistory = metrics.getModelSummary(usedModel);
     let precision = 0.85; // Default
     if (modelHistory && modelHistory.precision.length > 0) {
       precision = modelHistory.precision.reduce((s, v) => s + v, 0) / modelHistory.precision.length;
@@ -197,18 +262,28 @@ async function cmdRun(description, options = {}) {
     const taskId = metrics.record({
       taskDescription: description,
       category: routingResult.category,
-      model: selectedModel,
+      model: usedModel,
       precision: result.success ? precision : Math.max(precision - 0.3, 0.1),
       cost: estimatedCost,
       latencyMs,
       tokensIn: result.tokens?.in || 0,
       tokensOut: result.tokens?.out || 0,
       passed: result.success,
-      routingScore: routingResult.score
+      routingScore: routingResult.score,
+      fallbackAttempts: attempts,
+      routingSource,
+      cached: cacheHit,
+      feature: process.env.HEC_FEATURE || undefined,
+      user: process.env.HEC_USER || undefined,
+      timings: { ...timings, recordMs: Date.now() - startTime - latencyMs }
     });
 
     console.log(`  Task ID:      ${taskId}`);
     console.log(`  Custo estim.: $${estimatedCost.toFixed(6)}`);
+    if (attempts > 1) console.log(`  Fallbacks:    ${attempts - 1} (modelo final: ${usedModel})`);
+    if (process.env.HEC_LOG_LEVEL === 'trace') {
+      console.log(`  [trace] timings: classify=${timings.classifyMs}ms select=${timings.selectMs}ms call=${timings.callMs}ms record=${(Date.now() - startTime - latencyMs).toFixed(0)}ms`);
+    }
 
     // Show response preview
     if (result.content) {
@@ -217,9 +292,8 @@ async function cmdRun(description, options = {}) {
     }
     console.log('═══════════════════════════════════════\n');
 
-  } catch (err) {
-    const latencyMs = Date.now() - startTime;
-    console.error(`  ❌ Erro: ${err.message}`);
+  } else {
+    console.error(`  ❌ Todos os ${attempts} modelo(s) falharam. Último erro: ${lastError ? lastError.message.substring(0, 200) : 'desconhecido'}`);
 
     metrics.record({
       taskDescription: description,
@@ -231,9 +305,16 @@ async function cmdRun(description, options = {}) {
       tokensIn: 0,
       tokensOut: 0,
       passed: false,
-      error: err.message,
-      routingScore: routingResult.score
+      error: lastError ? lastError.message : 'todos os fallbacks falharam',
+      routingScore: routingResult.score,
+      fallbackAttempts: attempts,
+      routingSource,
+      cached: false,
+      feature: process.env.HEC_FEATURE || undefined,
+      user: process.env.HEC_USER || undefined,
+      timings: { ...timings, recordMs: 0 }
     });
+    console.log('═══════════════════════════════════════\n');
   }
 }
 
@@ -320,15 +401,13 @@ async function runNonChatModality(mod, description, options = {}) {
   }
 }
 
-// Chamada genérica a um endpoint /v1/* (não-chat) com payload JSON.
-function callModality(endpoint, payloadObj) {
+// Faz uma única requisição POST a um executor (target = {protocol, hostname, port, path}).
+// Resolve com { statusCode, data (string), buf (Buffer), headers }. Rejeita em erro de rede/timeout.
+function singleRequest(target, endpoint, payload, timeoutMs = 60000) {
   return new Promise((resolve, reject) => {
     const http = require('http');
     const https = require('https');
     const executor = require('./lib/executor');
-    const payload = JSON.stringify(payloadObj);
-
-    const target = executor.parseExecutorUrl();
     const client = target.protocol === 'https' ? https : http;
     const authHeader = executor.getExecutorApiKey() ? { 'Authorization': 'Bearer ' + executor.getExecutorApiKey() } : {};
     const options = {
@@ -341,68 +420,17 @@ function callModality(endpoint, payloadObj) {
         ...authHeader,
         'Content-Length': Buffer.byteLength(payload)
       },
-      timeout: 60000
+      timeout: timeoutMs
     };
 
     const req = client.request(options, (res) => {
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
       res.on('end', () => {
-        const data = Buffer.concat(chunks).toString('utf-8');
         const buf = Buffer.concat(chunks);
-        if (res.statusCode >= 400) {
-          reject(new Error(`HTTP ${res.statusCode}: ${data.substring(0, 200)}`));
-          return;
-        }
-        const contentType = (res.headers['content-type'] || '').toLowerCase();
-        // Resposta binária (TTS: audio/mpeg, image com ?response_format=binary) → salva em arquivo
-        if (contentType.includes('audio/') || contentType.includes('image/')) {
-          const ext = contentType.includes('audio/') ? 'mp3' : contentType.includes('png') ? 'png' : 'jpg';
-          const fs = require('fs');
-          const outPath = path.join(process.cwd(), `hec_output_${Date.now()}.${ext}`);
-          fs.writeFileSync(outPath, buf);
-          resolve({ success: true, content: `(arquivo binário salvo em ${outPath}, ${buf.length} bytes)`, raw: { binary: true, path: outPath, bytes: buf.length, contentType } });
-          return;
-        }
-        try {
-          const parsed = JSON.parse(data);
-          // Formata a resposta conforme a modalidade (cada endpoint tem shape próprio)
-          const content = parsed.data?.[0]?.url
-            || parsed.data?.[0]?.b64_json
-            || parsed.data?.[0]?.embedding
-            || parsed.results
-            || parsed.content
-            || parsed.audio
-            || parsed.text
-            || data;
-
-          // Preview legível por modalidade
-          let formatted = '';
-          if (Array.isArray(parsed.results)) {
-            // web-search: lista de {title, url, snippet}
-            formatted = parsed.results.slice(0, 5).map((r, i) =>
-              `${i + 1}. ${r.title || ''}\n   ${r.url || ''}${r.snippet ? '\n   ' + String(r.snippet).substring(0, 120) : ''}`
-            ).join('\n');
-          } else if (parsed.content && typeof parsed.content === 'object' && parsed.content.text) {
-            // web-fetch: { content: { format, text, length } }
-            formatted = String(parsed.content.text).substring(0, 400);
-          } else if (parsed.title) {
-            formatted = `[${parsed.title}] ` + String(parsed.content?.text || parsed.content || '').substring(0, 400);
-          } else if (Array.isArray(content)) {
-            formatted = JSON.stringify(content).substring(0, 400);
-          } else if (typeof content === 'object' && content !== null) {
-            formatted = JSON.stringify(content).substring(0, 400);
-          } else {
-            formatted = String(content).substring(0, 400);
-          }
-
-          resolve({ success: true, content: formatted, raw: parsed });
-        } catch (_e) {
-          resolve({ success: true, content: data.substring(0, 500), raw: data });
-        }
+        resolve({ statusCode: res.statusCode, data: buf.toString('utf-8'), buf, headers: res.headers });
       });
     });
-
     req.on('error', reject);
     req.on('timeout', () => { req.destroy(); reject(new Error('Timeout (60s)')); });
     req.write(payload);
@@ -410,11 +438,88 @@ function callModality(endpoint, payloadObj) {
   });
 }
 
+// Cascata de gateways (G8): tenta cada URL de HEC_EXECUTOR_URLS até uma responder.
+// Retorna { result, url } ou rejeita com o último erro.
+async function requestWithGatewayFallback(endpoint, payload, handler) {
+  const executor = require('./lib/executor');
+  const urls = executor.getExecutorUrls();
+  let lastError = null;
+  for (const url of urls) {
+    const target = executor.parseExecutorUrl(url);
+    try {
+      const response = await singleRequest(target, endpoint, payload);
+      const result = handler(response, url);
+      return result;
+    } catch (err) {
+      lastError = err;
+      if (urls.length > 1 && process.env.HEC_LOG_LEVEL === 'trace') {
+        console.error(`  [trace] gateway ${url} falhou: ${err.message.substring(0, 100)}`);
+      }
+    }
+  }
+  throw lastError || new Error('Nenhum gateway disponível');
+}
+
+// Chamada genérica a um endpoint /v1/* (não-chat) com payload JSON.
+function callModality(endpoint, payloadObj) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify(payloadObj);
+    requestWithGatewayFallback(endpoint, payload, (response) => {
+      const { statusCode, data, buf, headers } = response;
+      if (statusCode >= 400) {
+        throw new Error(`HTTP ${statusCode}: ${data.substring(0, 200)}`);
+      }
+      const contentType = (headers['content-type'] || '').toLowerCase();
+      // Resposta binária (TTS: audio/mpeg, image com ?response_format=binary) → salva em arquivo
+      if (contentType.includes('audio/') || contentType.includes('image/')) {
+        const ext = contentType.includes('audio/') ? 'mp3' : contentType.includes('png') ? 'png' : 'jpg';
+        const fs = require('fs');
+        const outPath = path.join(process.cwd(), `hec_output_${Date.now()}.${ext}`);
+        fs.writeFileSync(outPath, buf);
+        return { success: true, content: `(arquivo binário salvo em ${outPath}, ${buf.length} bytes)`, raw: { binary: true, path: outPath, bytes: buf.length, contentType } };
+      }
+      try {
+        const parsed = JSON.parse(data);
+        // Formata a resposta conforme a modalidade (cada endpoint tem shape próprio)
+        const content = parsed.data?.[0]?.url
+          || parsed.data?.[0]?.b64_json
+          || parsed.data?.[0]?.embedding
+          || parsed.results
+          || parsed.content
+          || parsed.audio
+          || parsed.text
+          || data;
+
+        // Preview legível por modalidade
+        let formatted = '';
+        if (Array.isArray(parsed.results)) {
+          // web-search: lista de {title, url, snippet}
+          formatted = parsed.results.slice(0, 5).map((r, i) =>
+            `${i + 1}. ${r.title || ''}\n   ${r.url || ''}${r.snippet ? '\n   ' + String(r.snippet).substring(0, 120) : ''}`
+          ).join('\n');
+        } else if (parsed.content && typeof parsed.content === 'object' && parsed.content.text) {
+          // web-fetch: { content: { format, text, length } }
+          formatted = String(parsed.content.text).substring(0, 400);
+        } else if (parsed.title) {
+          formatted = `[${parsed.title}] ` + String(parsed.content?.text || parsed.content || '').substring(0, 400);
+        } else if (Array.isArray(content)) {
+          formatted = JSON.stringify(content).substring(0, 400);
+        } else if (typeof content === 'object' && content !== null) {
+          formatted = JSON.stringify(content).substring(0, 400);
+        } else {
+          formatted = String(content).substring(0, 400);
+        }
+
+        return { success: true, content: formatted, raw: parsed };
+      } catch (_e) {
+        return { success: true, content: data.substring(0, 500), raw: data };
+      }
+    }).then(resolve).catch(reject);
+  });
+}
+
 function callProxyPal(model, prompt) {
   return new Promise((resolve, reject) => {
-    const http = require('http');
-    const https = require('https');
-    const executor = require('./lib/executor');
     const payload = JSON.stringify({
       model,
       messages: [
@@ -426,52 +531,30 @@ function callProxyPal(model, prompt) {
       stream: false
     });
 
-    const target = executor.parseExecutorUrl();
-    const client = target.protocol === 'https' ? https : http;
-    const authHeader = executor.getExecutorApiKey() ? { 'Authorization': 'Bearer ' + executor.getExecutorApiKey() } : {};
-    const options = {
-      hostname: target.hostname,
-      port: target.port,
-      path: target.path + '/v1/chat/completions',
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeader,
-        'Content-Length': Buffer.byteLength(payload)
-      },
-      timeout: 60000
-    };
-
-    const req = client.request(options, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end', () => {
-        try {
-          const parsed = JSON.parse(data);
-          if (parsed.error) {
-            reject(new Error(parsed.error.message || parsed.error));
-            return;
-          }
-          resolve({
-            success: true,
-            content: parsed.choices?.[0]?.message?.content || '',
-            tokens: {
-              in: parsed.usage?.prompt_tokens || 0,
-              out: parsed.usage?.completion_tokens || 0
-            },
-            model: parsed.model,
-            raw: parsed
-          });
-        } catch (e) {
-          reject(new Error(`Falha ao parsear resposta: ${e.message}`));
+    requestWithGatewayFallback('/v1/chat/completions', payload, (response) => {
+      const { statusCode, data } = response;
+      if (statusCode >= 400) {
+        throw new Error(`HTTP ${statusCode}: ${data.substring(0, 200)}`);
+      }
+      try {
+        const parsed = JSON.parse(data);
+        if (parsed.error) {
+          throw new Error(parsed.error.message || parsed.error);
         }
-      });
-    });
-
-    req.on('error', reject);
-    req.on('timeout', () => { req.destroy(); reject(new Error('Timeout (60s)')); });
-    req.write(payload);
-    req.end();
+        return {
+          success: true,
+          content: parsed.choices?.[0]?.message?.content || '',
+          tokens: {
+            in: parsed.usage?.prompt_tokens || 0,
+            out: parsed.usage?.completion_tokens || 0
+          },
+          model: parsed.model,
+          raw: parsed
+        };
+      } catch (e) {
+        throw new Error(`Falha ao parsear resposta: ${e.message}`);
+      }
+    }).then(resolve).catch(reject);
   });
 }
 
@@ -882,14 +965,8 @@ const STANDBY_REASON = {
 
 async function cmdModalityStatus() {
   console.log('\n📡 STATUS DAS MODALIDADES (probe real no gateway)');
-  console.log('═══════════════════════════════════════════');
-  const defs = modality.getModalityDefinitions();
-
-  // Probe real em cada modalidade testável (em paralelo)
-  const results = await Promise.all(defs.map(async (def) => {
-    const probe = await probeModality(def.modality);
-    return { ...def, ...probe };
-  }));
+  console.log('═══════════════════════════════════════');
+  const results = await snapshotModalities();
 
   for (const r of results) {
     const status = r.online ? '🟢 online' : '⚪ standby';
@@ -901,9 +978,60 @@ async function cmdModalityStatus() {
     }
     console.log(line);
   }
-  console.log('═══════════════════════════════════════════');
+  console.log('═══════════════════════════════════════');
   console.log('  standby = estrutura pronta, aguardando backend/credencial.');
   console.log('  Ative no 9router (dashboard → Providers) e rode `hec modality status` de novo.');
+}
+
+// Snapshot { modality: online } para todas as modalidades (reutilizado pelo watchdog G7).
+async function snapshotModalities() {
+  const defs = modality.getModalityDefinitions();
+  return Promise.all(defs.map(async (def) => {
+    const probe = await probeModality(def.modality);
+    return { ...def, ...probe };
+  }));
+}
+
+// ─── G7: watchdog — monitora transições online↔offline e loga alertas ───────
+async function cmdWatchdog(options = {}) {
+  const intervalMs = parseInt(options.intervalMs || process.env.HEC_WATCH_INTERVAL || '60000', 10);
+  const once = options.once || process.argv.includes('--once');
+
+  console.log(`\n🐕 WATCHDOG — monitorando modalidades (intervalo ${Math.round(intervalMs / 1000)}s${once ? ', uma vez' : ''})`);
+  console.log('═══════════════════════════════════════');
+  console.log(`  Alertas em: ${alerts.ALERTS_FILE}`);
+  console.log('  (Ctrl+C para parar)\n');
+
+  let previous = null;
+
+  const tick = async () => {
+    const results = await snapshotModalities();
+    const current = {};
+    for (const r of results) current[r.modality] = r.online;
+
+    if (previous) {
+      const transitions = alerts.diffStates(previous, current);
+      for (const t of transitions) {
+        const arrow = t.to === 'online' ? '🟢 voltou' : '🔴 caiu';
+        console.log(`  [${new Date(t.timestamp).toLocaleTimeString('pt-BR')}] ${arrow} ${t.modality}`);
+        alerts.logAlert(t);
+      }
+      if (transitions.length === 0 && process.env.HEC_LOG_LEVEL === 'trace') {
+        console.log(`  [trace] sem mudanças (${Object.keys(current).length} modalidades)`);
+      }
+    } else {
+      console.log('  Primeira leitura — baseline estabelecido.');
+      const offline = Object.entries(current).filter(([, on]) => !on).map(([k]) => k);
+      if (offline.length) console.log(`  ⚠ Já em standby: ${offline.join(', ')}`);
+    }
+    previous = current;
+  };
+
+  await tick();
+  if (once) return;
+
+  const timer = setInterval(tick, intervalMs);
+  process.on('SIGINT', () => { clearInterval(timer); process.exit(0); });
 }
 
 // Faz um probe real em uma modalidade (chamada mínima) e retorna { online, detail }.
@@ -1001,6 +1129,10 @@ async function main() {
       else if (arg === 'status') await cmdModalityStatus();
       else if (arg) cmdModalityDryRun(arg);
       else console.log('Uso: hec modality list | status | <descricao-do-pedido>');
+      break;
+
+    case 'watchdog':
+      await cmdWatchdog({ once: process.argv.includes('--once') });
       break;
 
     case 'metrics': cmdMetrics(); break;

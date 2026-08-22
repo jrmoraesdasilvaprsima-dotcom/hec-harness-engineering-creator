@@ -39,6 +39,9 @@ CLAUDE.local.md
 # HEC — harnesses gerados localmente
 /harness/
 /metrics/history.json
+/metrics/*.backup.json
+/cache/
+/metrics/alerts.log
 
 # Logs
 *.log
