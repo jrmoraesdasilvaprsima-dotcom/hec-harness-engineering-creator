@@ -125,6 +125,10 @@ async function cmdRun(description, options = {}) {
   }
 
   // Classify and select model
+  // useCombos: quando HEC_USE_COMBOS=1, delega a seleção ao gateway (combo por categoria)
+  if (process.env.HEC_USE_COMBOS === '1' && !options.model) {
+    options.useCombos = true;
+  }
   const routingResult = routing.selectModel(description, options);
   const selectedModel = options.model || routingResult.model;
 
@@ -223,6 +227,8 @@ async function cmdRun(description, options = {}) {
 function callProxyPal(model, prompt) {
   return new Promise((resolve, reject) => {
     const http = require('http');
+    const https = require('https');
+    const executor = require('./lib/executor');
     const payload = JSON.stringify({
       model,
       messages: [
@@ -230,22 +236,27 @@ function callProxyPal(model, prompt) {
         { role: 'user', content: prompt }
       ],
       max_tokens: 4096,
-      temperature: 0.3
+      temperature: 0.3,
+      stream: false
     });
 
+    const target = executor.parseExecutorUrl();
+    const client = target.protocol === 'https' ? https : http;
+    const authHeader = executor.getExecutorApiKey() ? { 'Authorization': 'Bearer ' + executor.getExecutorApiKey() } : {};
     const options = {
-      hostname: '127.0.0.1',
-      port: 8317,
-      path: '/v1/chat/completions',
+      hostname: target.hostname,
+      port: target.port,
+      path: target.path + '/v1/chat/completions',
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...authHeader,
         'Content-Length': Buffer.byteLength(payload)
       },
       timeout: 60000
     };
 
-    const req = http.request(options, (res) => {
+    const req = client.request(options, (res) => {
       let data = '';
       res.on('data', chunk => data += chunk);
       res.on('end', () => {

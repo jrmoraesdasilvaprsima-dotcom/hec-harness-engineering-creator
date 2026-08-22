@@ -10,8 +10,8 @@
     "hec:init": "node cli.js init",
     "hec:dashboard": "node cli.js dashboard",
     "hec:metrics": "node cli.js metrics",
-    "test": "node --test test/*.test.js",
-    "test:watch": "node --test --watch test/*.test.js"
+    "test": "node --test --test-concurrency=1 test/*.test.js",
+    "test:watch": "node --test --test-concurrency=1 --watch test/*.test.js"
   },
   "keywords": [
     "harness",
