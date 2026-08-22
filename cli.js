@@ -267,8 +267,12 @@ function buildModalityPayload(modalityName, description, model) {
       return { model, input: description };
     case 'web-search':
       return { model, query: description, max_results: 5 };
-    case 'web-fetch':
-      return { model, url: description, format: 'markdown' };
+    case 'web-fetch': {
+      // Extrai a URL do texto (ex.: "extrair o conteudo dessa url https://...")
+      const urlMatch = description.match(/https?:\/\/[^\s"']+/i);
+      const url = urlMatch ? urlMatch[0] : description.trim();
+      return { model, url, format: 'markdown' };
+    }
     default:
       return null;
   }
@@ -306,7 +310,7 @@ async function runNonChatModality(mod, description, options = {}) {
     console.log(`  Status:       ${result.success ? '✅ Sucesso' : '❌ Falha'}`);
     console.log(`  Latencia:     ${latencyMs}ms`);
     if (result.content) {
-      const preview = String(result.content).substring(0, 200);
+      const preview = String(result.content).substring(0, 500);
       console.log(`\n  Resposta (preview):\n  ${preview}`);
     }
     console.log('═══════════════════════════════════════\n');
@@ -350,7 +354,7 @@ function callModality(endpoint, payloadObj) {
         }
         try {
           const parsed = JSON.parse(data);
-          // Formas de resposta variam por modalidade
+          // Formata a resposta conforme a modalidade (cada endpoint tem shape próprio)
           const content = parsed.data?.[0]?.url
             || parsed.data?.[0]?.b64_json
             || parsed.data?.[0]?.embedding
@@ -359,7 +363,28 @@ function callModality(endpoint, payloadObj) {
             || parsed.audio
             || parsed.text
             || data;
-          resolve({ success: true, content, raw: parsed });
+
+          // Preview legível por modalidade
+          let formatted = '';
+          if (Array.isArray(parsed.results)) {
+            // web-search: lista de {title, url, snippet}
+            formatted = parsed.results.slice(0, 5).map((r, i) =>
+              `${i + 1}. ${r.title || ''}\n   ${r.url || ''}${r.snippet ? '\n   ' + String(r.snippet).substring(0, 120) : ''}`
+            ).join('\n');
+          } else if (parsed.content && typeof parsed.content === 'object' && parsed.content.text) {
+            // web-fetch: { content: { format, text, length } }
+            formatted = String(parsed.content.text).substring(0, 400);
+          } else if (parsed.title) {
+            formatted = `[${parsed.title}] ` + String(parsed.content?.text || parsed.content || '').substring(0, 400);
+          } else if (Array.isArray(content)) {
+            formatted = JSON.stringify(content).substring(0, 400);
+          } else if (typeof content === 'object' && content !== null) {
+            formatted = JSON.stringify(content).substring(0, 400);
+          } else {
+            formatted = String(content).substring(0, 400);
+          }
+
+          resolve({ success: true, content: formatted, raw: parsed });
         } catch (_e) {
           resolve({ success: true, content: data.substring(0, 500), raw: data });
         }
