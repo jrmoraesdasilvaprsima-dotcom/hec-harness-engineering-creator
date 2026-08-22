@@ -14,12 +14,15 @@ const HARNESS_DIR = path.join(__dirname, '..', 'harness');
 const METRICS_FILE = path.join(__dirname, '..', 'metrics', 'history.json');
 
 // Helper: run CLI as subprocess, return { stdout, stderr, all, status }
+// options.env: extra env vars (merged over process.env) — para forçar estado determinístico
 function runCLI(...args) {
+  const opts = (args.length > 0 && typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null && 'env' in args[args.length - 1]) ? args.pop() : {};
   // Quote arguments with spaces so multi-word descriptions aren't split
   const quoted = args.map(a => a.includes(' ') ? `"${a}"` : a).join(' ');
   const cmd = `node "${CLI_PATH}" ${quoted}`;
+  const execEnv = opts.env ? { ...process.env, ...opts.env } : process.env;
   try {
-    const stdout = execSync(cmd, { encoding: 'utf-8', timeout: 15000 });
+    const stdout = execSync(cmd, { encoding: 'utf-8', timeout: 15000, env: execEnv });
     return { stdout, stderr: '', all: stdout, status: 0 };
   } catch (err) {
     const stdout = err.stdout || '';
@@ -265,12 +268,13 @@ describe('cli.js', () => {
   // MODEL LIST
   // -----------------------------------------------------------------------
   it('model list should show catalog when ProxyPal is offline', () => {
-    const { stdout, status } = runCLI('model', 'list');
+    // Força executor offline (porta morta) — determinístico, independe do .env
+    const { stdout, status } = runCLI('model', 'list', { env: { HEC_EXECUTOR_URL: 'http://127.0.0.1:1/v1' } });
     assert.strictEqual(status, 0);
-    // ProxyPal is offline, so it should show the catalog
+    // Executor offline → deve mostrar o catálogo de modelos conhecidos
     assert.ok(
       stdout.includes('Catalogo') || stdout.includes('catalog'),
-      'should show model catalog when ProxyPal is offline'
+      'should show model catalog when executor is offline'
     );
   });
 
