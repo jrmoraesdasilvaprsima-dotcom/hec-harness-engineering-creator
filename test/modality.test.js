@@ -15,6 +15,7 @@ describe('modality.js — classifyModality()', () => {
     { desc: 'criar um desenho de um dragão', expected: 'image' },
     { desc: 'gerar um video de um por do sol', expected: 'video' },
     { desc: 'transformar texto em voz', expected: 'tts' },
+    { desc: 'transformar em voz: olá mundo', expected: 'tts' },
     { desc: 'narrar este texto em voz alta', expected: 'tts' },
     { desc: 'transcrever o audio da gravacao', expected: 'stt' },
     { desc: 'converter audio em texto para legenda', expected: 'stt' },

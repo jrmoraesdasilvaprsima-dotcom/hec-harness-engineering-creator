@@ -345,11 +345,23 @@ function callModality(endpoint, payloadObj) {
     };
 
     const req = client.request(options, (res) => {
-      let data = '';
-      res.on('data', chunk => data += chunk);
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
       res.on('end', () => {
+        const data = Buffer.concat(chunks).toString('utf-8');
+        const buf = Buffer.concat(chunks);
         if (res.statusCode >= 400) {
           reject(new Error(`HTTP ${res.statusCode}: ${data.substring(0, 200)}`));
+          return;
+        }
+        const contentType = (res.headers['content-type'] || '').toLowerCase();
+        // Resposta binária (TTS: audio/mpeg, image com ?response_format=binary) → salva em arquivo
+        if (contentType.includes('audio/') || contentType.includes('image/')) {
+          const ext = contentType.includes('audio/') ? 'mp3' : contentType.includes('png') ? 'png' : 'jpg';
+          const fs = require('fs');
+          const outPath = path.join(process.cwd(), `hec_output_${Date.now()}.${ext}`);
+          fs.writeFileSync(outPath, buf);
+          resolve({ success: true, content: `(arquivo binário salvo em ${outPath}, ${buf.length} bytes)`, raw: { binary: true, path: outPath, bytes: buf.length, contentType } });
           return;
         }
         try {
@@ -845,6 +857,119 @@ function cmdModalityDryRun(description) {
 }
 
 // ---------------------------------------------------------------------------
+// MODALITY STATUS — detecta online/standby de cada modalidade (probe real)
+// ---------------------------------------------------------------------------
+const MODALITY_DISCOVERY = {
+  chat: '/models',
+  image: '/models/image',
+  video: '/models/video',
+  tts: '/models/tts',
+  stt: '/models/stt',
+  embedding: '/models/embedding',
+  'web-search': '/models/web',
+  'web-fetch': '/models/web',
+};
+
+// Modalidades que exigem conta paga / backend dedicado (standby por design até ativar)
+const STANDBY_REASON = {
+  image: 'conta de geração de imagem (ChatGPT Plus/Pro, Gemini, etc.)',
+  video: 'conta xAI (grok-imagine-video)',
+  tts: 'provedor TTS (ElevenLabs, OpenAI, edge-tts, etc.)',
+  stt: 'provedor STT (Groq/Whisper, Deepgram, etc.)',
+  'web-search': 'chave Tavily/Brave/Exa',
+  'web-fetch': 'chave Firecrawl/Jina/Tavily',
+};
+
+async function cmdModalityStatus() {
+  console.log('\n📡 STATUS DAS MODALIDADES (probe real no gateway)');
+  console.log('═══════════════════════════════════════════');
+  const defs = modality.getModalityDefinitions();
+
+  // Probe real em cada modalidade testável (em paralelo)
+  const results = await Promise.all(defs.map(async (def) => {
+    const probe = await probeModality(def.modality);
+    return { ...def, ...probe };
+  }));
+
+  for (const r of results) {
+    const status = r.online ? '🟢 online' : '⚪ standby';
+    let line = `  ${status.padEnd(12)} ${r.modality.padEnd(12)}`;
+    if (r.online) {
+      line += `respondendo (${r.detail || 'ok'})`;
+    } else {
+      line += `aguardando backend — requer ${STANDBY_REASON[r.modality] || 'credencial'}`;
+    }
+    console.log(line);
+  }
+  console.log('═══════════════════════════════════════════');
+  console.log('  standby = estrutura pronta, aguardando backend/credencial.');
+  console.log('  Ative no 9router (dashboard → Providers) e rode `hec modality status` de novo.');
+}
+
+// Faz um probe real em uma modalidade (chamada mínima) e retorna { online, detail }.
+async function probeModality(modalityName) {
+  const http = require('http');
+  const https = require('https');
+  const executor = require('./lib/executor');
+
+  // Modalidades que não são testáveis com chamada JSON mínima → sempre standby
+  // (video é async submit+poll; stt exige arquivo multipart).
+  if (modalityName === 'video' || modalityName === 'stt') {
+    return { online: false, detail: 'requer fluxo especial (arquivo/async)' };
+  }
+
+  const probe = buildProbePayload(modalityName);
+  if (!probe) return { online: false, detail: 'não testável' };
+
+  const target = executor.parseExecutorUrl();
+  const client = target.protocol === 'https' ? https : http;
+  const authHeader = executor.getExecutorApiKey() ? { 'Authorization': 'Bearer ' + executor.getExecutorApiKey() } : {};
+
+  return new Promise((resolve) => {
+    const payload = JSON.stringify(probe.body);
+    const req = client.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: target.path + probe.endpoint,
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeader, 'Content-Length': Buffer.byteLength(payload) },
+      timeout: 20000
+    }, (res) => {
+      let data = '';
+      res.on('data', c => data += c);
+      res.on('end', () => {
+        const ok = res.statusCode < 400;
+        resolve({ online: ok, detail: ok ? `HTTP ${res.statusCode}` : `HTTP ${res.statusCode}` });
+      });
+    });
+    req.on('error', () => resolve({ online: false, detail: 'sem conexão' }));
+    req.on('timeout', () => { req.destroy(); resolve({ online: false, detail: 'timeout' }); });
+    req.write(payload);
+    req.end();
+  });
+}
+
+// Payload mínimo de probe por modalidade (o modelo default vem de DEFAULT_MODALITY_MODELS).
+function buildProbePayload(modalityName) {
+  switch (modalityName) {
+    case 'chat':
+      return { endpoint: '/chat/completions', body: { model: 'kr/deepseek-3.2', messages: [{ role: 'user', content: 'ok' }], max_tokens: 5, stream: false } };
+    case 'image':
+      return { endpoint: '/images/generations', body: { model: DEFAULT_MODALITY_MODELS.image, prompt: 'test', n: 1 } };
+    case 'tts':
+      return { endpoint: '/audio/speech', body: { model: DEFAULT_MODALITY_MODELS.tts, input: 'test' } };
+    case 'embedding':
+      return { endpoint: '/embeddings', body: { model: DEFAULT_MODALITY_MODELS.embedding, input: 'test' } };
+    case 'web-search':
+      return { endpoint: '/search', body: { model: DEFAULT_MODALITY_MODELS['web-search'], query: 'test', max_results: 1 } };
+    case 'web-fetch':
+      return { endpoint: '/web/fetch', body: { model: DEFAULT_MODALITY_MODELS['web-fetch'], url: 'https://example.com', format: 'markdown' } };
+    default:
+      return null;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // MAIN
 // ---------------------------------------------------------------------------
 async function main() {
@@ -873,8 +998,9 @@ async function main() {
 
     case 'modality':
       if (arg === 'list') cmdModalityList();
+      else if (arg === 'status') await cmdModalityStatus();
       else if (arg) cmdModalityDryRun(arg);
-      else console.log('Uso: hec modality list | <descricao-do-pedido>');
+      else console.log('Uso: hec modality list | status | <descricao-do-pedido>');
       break;
 
     case 'metrics': cmdMetrics(); break;
