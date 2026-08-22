@@ -11,6 +11,7 @@ const { execSync, spawn } = require('child_process');
 const metrics = require('./lib/metrics');
 const routing = require('./lib/routing');
 const models = require('./lib/models');
+const modality = require('./lib/modality');
 const dashboard = require('./lib/dashboard');
 const optimize = require('./lib/optimize');
 const autoadjust = require('./lib/autoadjust');
@@ -33,10 +34,14 @@ COMANDOS PRINCIPAIS:
   dashboard             Abre o dashboard no navegador
   dashboard --generate  Regenera o dashboard HTML sem abrir
 
-  run <descricao>       Executa tarefa com roteamento inteligente
+  run <descricao>       Executa tarefa com roteamento inteligente (multi-modalidade)
     --model <id>        Forcar modelo especifico
     --cat <categoria>   Forcar categoria (reasoning|code|creative|simple|analysis)
     --dry-run           Mostra qual modelo seria usado sem executar
+
+  embed <texto>         Gera embeddings (vetorização / RAG) via gateway
+  modality list         Lista as 8 modalidades suportadas
+  modality <descricao>  Classifica a modalidade de um pedido (sem executar)
 
   metrics               Exibe metricas resumidas no terminal
 
@@ -124,7 +129,15 @@ async function cmdRun(description, options = {}) {
     process.exit(1);
   }
 
-  // Classify and select model
+  // ── Fase 1 (multi-modalidade): detecta a modalidade do pedido ──────────────
+  const mod = modality.classifyModality(description);
+  if (!modality.isChat(mod.modality)) {
+    // Modalidade não-texto (image/video/tts/stt/embedding/web-search/web-fetch)
+    await runNonChatModality(mod, description, options);
+    return;
+  }
+
+  // ── Chat (texto): fluxo original — 5 categorias + combo ────────────────────
   // useCombos: quando HEC_USE_COMBOS=1, delega a seleção ao gateway (combo por categoria)
   if (process.env.HEC_USE_COMBOS === '1' && !options.model) {
     options.useCombos = true;
@@ -222,6 +235,142 @@ async function cmdRun(description, options = {}) {
       routingScore: routingResult.score
     });
   }
+}
+
+// ─── Multi-modalidade (Fase 1) ───────────────────────────────────────────────
+// Roteia pedidos não-texto (image/video/tts/stt/embedding/web-search/web-fetch)
+// para o endpoint correto do gateway. Modelos default por modalidade são
+// configuráveis via env HEC_<MODALITY>_MODEL (ex.: HEC_EMBEDDING_MODEL).
+const DEFAULT_MODALITY_MODELS = {
+  image:      process.env.HEC_IMAGE_MODEL || 'gemini/gemini-3-pro-image-preview',
+  video:      process.env.HEC_VIDEO_MODEL || 'xai/grok-imagine-video',
+  tts:        process.env.HEC_TTS_MODEL || 'edge-tts/pt-BR-AntonioNeural',
+  stt:        process.env.HEC_STT_MODEL || 'groq/whisper-large-v3-turbo',
+  embedding:  process.env.HEC_EMBEDDING_MODEL || 'openrouter/nvidia/llama-nemotron-embed-vl-1b-v2:free',
+  'web-search': process.env.HEC_WEB_SEARCH_MODEL || 'tavily',
+  'web-fetch': process.env.HEC_WEB_FETCH_MODEL || 'jina-reader',
+};
+
+// Payload de cada modalidade (o campo de entrada varia por endpoint).
+function buildModalityPayload(modalityName, description, model) {
+  switch (modalityName) {
+    case 'image':
+      return { model, prompt: description, n: 1 };
+    case 'video':
+      return { model, prompt: description };
+    case 'tts':
+      return { model, input: description };
+    case 'stt':
+      // STT exige arquivo multipart — não suportado via `run` (use comando dedicado futuro).
+      return null;
+    case 'embedding':
+      return { model, input: description };
+    case 'web-search':
+      return { model, query: description, max_results: 5 };
+    case 'web-fetch':
+      return { model, url: description, format: 'markdown' };
+    default:
+      return null;
+  }
+}
+
+async function runNonChatModality(mod, description, options = {}) {
+  const { modality: mName, endpoint, label } = mod;
+  const model = options.model || DEFAULT_MODALITY_MODELS[mName];
+  const payloadObj = buildModalityPayload(mName, description, model);
+
+  console.log('\n🚀 EXECUTANDO TAREFA (multi-modalidade)');
+  console.log('═══════════════════════════════════════');
+  console.log(`  Descricao:    ${description}`);
+  console.log(`  Modalidade:   ${mName} (${label})`);
+  console.log(`  Endpoint:     ${endpoint}`);
+  console.log(`  Modelo:       ${model || '(n/a)'}`);
+  console.log('───────────────────────────────────────');
+
+  if (options.dryRun) {
+    console.log('  🔍 DRY RUN — nenhuma chamada realizada.');
+    console.log('═══════════════════════════════════════\n');
+    return;
+  }
+
+  if (payloadObj === null) {
+    console.error(`  ❌ Modalidade '${mName}' exige entrada especial (ex.: arquivo de áudio para STT) — não suportada via \`run\`.`);
+    console.log('═══════════════════════════════════════\n');
+    return;
+  }
+
+  const startTime = Date.now();
+  try {
+    const result = await callModality(endpoint, payloadObj);
+    const latencyMs = Date.now() - startTime;
+    console.log(`  Status:       ${result.success ? '✅ Sucesso' : '❌ Falha'}`);
+    console.log(`  Latencia:     ${latencyMs}ms`);
+    if (result.content) {
+      const preview = String(result.content).substring(0, 200);
+      console.log(`\n  Resposta (preview):\n  ${preview}`);
+    }
+    console.log('═══════════════════════════════════════\n');
+  } catch (err) {
+    console.error(`  ❌ Erro: ${err.message}`);
+    console.log('═══════════════════════════════════════\n');
+  }
+}
+
+// Chamada genérica a um endpoint /v1/* (não-chat) com payload JSON.
+function callModality(endpoint, payloadObj) {
+  return new Promise((resolve, reject) => {
+    const http = require('http');
+    const https = require('https');
+    const executor = require('./lib/executor');
+    const payload = JSON.stringify(payloadObj);
+
+    const target = executor.parseExecutorUrl();
+    const client = target.protocol === 'https' ? https : http;
+    const authHeader = executor.getExecutorApiKey() ? { 'Authorization': 'Bearer ' + executor.getExecutorApiKey() } : {};
+    const options = {
+      hostname: target.hostname,
+      port: target.port,
+      path: target.path + endpoint,
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeader,
+        'Content-Length': Buffer.byteLength(payload)
+      },
+      timeout: 60000
+    };
+
+    const req = client.request(options, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        if (res.statusCode >= 400) {
+          reject(new Error(`HTTP ${res.statusCode}: ${data.substring(0, 200)}`));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(data);
+          // Formas de resposta variam por modalidade
+          const content = parsed.data?.[0]?.url
+            || parsed.data?.[0]?.b64_json
+            || parsed.data?.[0]?.embedding
+            || parsed.results
+            || parsed.content
+            || parsed.audio
+            || parsed.text
+            || data;
+          resolve({ success: true, content, raw: parsed });
+        } catch (_e) {
+          resolve({ success: true, content: data.substring(0, 500), raw: data });
+        }
+      });
+    });
+
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('Timeout (60s)')); });
+    req.write(payload);
+    req.end();
+  });
 }
 
 function callProxyPal(model, prompt) {
@@ -607,6 +756,70 @@ function cmdAutoAdjust(options = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// EMBED (Fase 2a — embeddings via gateway; o modelo nvidia free já funciona)
+// ---------------------------------------------------------------------------
+const EMBEDDING_ENDPOINT = '/embeddings';
+
+async function cmdEmbed(text) {
+  if (!text) {
+    console.error('❌ Uso: hec embed <texto>');
+    process.exit(1);
+  }
+  const mName = 'embedding';
+  const model = process.env.HEC_EMBEDDING_MODEL || DEFAULT_MODALITY_MODELS.embedding;
+  const payload = { model, input: text };
+
+  console.log('\n🧮 EMBEDDING');
+  console.log('═══════════════════════════════════════');
+  console.log(`  Modelo:   ${model}`);
+  console.log(`  Input:    ${text.substring(0, 60)}${text.length > 60 ? '...' : ''}`);
+  console.log('───────────────────────────────────────');
+
+  const startTime = Date.now();
+  try {
+    const result = await callModality(EMBEDDING_ENDPOINT, payload);
+    const latencyMs = Date.now() - startTime;
+    console.log(`  Status:   ${result.success ? '✅ Sucesso' : '❌ Falha'}`);
+    console.log(`  Latencia: ${latencyMs}ms`);
+    const emb = result.raw?.data?.[0]?.embedding;
+    if (Array.isArray(emb)) {
+      console.log(`  Dimensão: ${emb.length}`);
+      console.log(`  Preview:  [${emb.slice(0, 8).map(v => v.toFixed(5)).join(', ')}...]`);
+    } else if (result.content) {
+      console.log(`  Resposta: ${String(result.content).substring(0, 200)}`);
+    }
+    console.log('═══════════════════════════════════════\n');
+  } catch (err) {
+    console.error(`  ❌ Erro: ${err.message}`);
+    console.log('═══════════════════════════════════════\n');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// MODALITY (Fase 1 — inspecionar/classificar modalidade)
+// ---------------------------------------------------------------------------
+function cmdModalityList() {
+  console.log('\n🎯 MODALIDADES (Fase 1 — multi-modalidade)');
+  console.log('═══════════════════════════════════════');
+  modality.getModalityDefinitions().forEach(m => {
+    console.log(`  ${m.modality.padEnd(12)} ${m.endpoint.padEnd(22)} ${m.label}`);
+  });
+  console.log('═══════════════════════════════════════');
+  console.log('  Use: hec modality "<descricao>" para classificar um pedido.');
+  console.log('       hec run "<descricao>" para executar (roteia por modalidade).');
+}
+
+function cmdModalityDryRun(description) {
+  const m = modality.classifyModality(description);
+  console.log('\n🔍 CLASSIFICAÇÃO DE MODALIDADE');
+  console.log('═══════════════════════════════════════');
+  console.log(`  Descricao:  ${description}`);
+  console.log(`  Modalidade: ${m.modality} (${m.label})`);
+  console.log(`  Endpoint:   ${m.endpoint}`);
+  console.log('═══════════════════════════════════════');
+}
+
+// ---------------------------------------------------------------------------
 // MAIN
 // ---------------------------------------------------------------------------
 async function main() {
@@ -627,6 +840,16 @@ async function main() {
         dryRun: process.argv.includes('--dry-run'),
         excludeModels: null
       });
+      break;
+
+    case 'embed':
+      await cmdEmbed(arg);
+      break;
+
+    case 'modality':
+      if (arg === 'list') cmdModalityList();
+      else if (arg) cmdModalityDryRun(arg);
+      else console.log('Uso: hec modality list | <descricao-do-pedido>');
       break;
 
     case 'metrics': cmdMetrics(); break;
