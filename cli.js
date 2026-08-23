@@ -39,11 +39,13 @@ COMANDOS PRINCIPAIS:
   run <descricao>       Executa tarefa com roteamento inteligente (multi-modalidade)
     --model <id>        Forcar modelo especifico
     --cat <categoria>   Forcar categoria (reasoning|code|creative|simple|analysis)
+    --complexity <lvl>  Forcar complexidade (low|high)
     --dry-run           Mostra qual modelo seria usado sem executar
 
   embed <texto>         Gera embeddings (vetorização / RAG) via gateway
   modality list         Lista as 8 modalidades suportadas
   modality <descricao>  Classifica a modalidade de um pedido (sem executar)
+  complexity <desc>     Classifica a complexidade de um pedido (low|high)
 
   metrics               Exibe metricas resumidas no terminal
 
@@ -161,6 +163,9 @@ async function cmdRun(description, options = {}) {
       const semanticResult = await require('./lib/semantic').classifySemantic(description);
       if (semanticResult && semanticResult.category) {
         options._forcedCategory = semanticResult.category;
+        if (semanticResult.complexity && !options.complexity) {
+          options.complexity = semanticResult.complexity;
+        }
         routingSource = 'semantic';
       }
     }
@@ -191,6 +196,7 @@ async function cmdRun(description, options = {}) {
   console.log('═══════════════════════════════════════');
   console.log(`  Descricao:    ${description}`);
   console.log(`  Categoria:    ${routingResult.category}`);
+  console.log(`  Complexidade: ${routingResult.complexity || 'n/a'}`);
   console.log(`  Modelo:       ${selectedModel}`);
   console.log(`  Score:        ${(routingResult.score * 100).toFixed(1)}%`);
   console.log('───────────────────────────────────────');
@@ -262,6 +268,7 @@ async function cmdRun(description, options = {}) {
     const taskId = metrics.record({
       taskDescription: description,
       category: routingResult.category,
+      complexity: routingResult.complexity,
       model: usedModel,
       precision: result.success ? precision : Math.max(precision - 0.3, 0.1),
       cost: estimatedCost,
@@ -298,6 +305,7 @@ async function cmdRun(description, options = {}) {
     metrics.record({
       taskDescription: description,
       category: routingResult.category,
+      complexity: routingResult.complexity,
       model: selectedModel,
       precision: 0,
       cost: 0,
@@ -939,6 +947,18 @@ function cmdModalityDryRun(description) {
   console.log('═══════════════════════════════════════');
 }
 
+// ─── COMPLEXIDADE (spec complexity-routing) ─────────────────────────────────
+function cmdComplexityDryRun(description) {
+  const r = routing.classifyComplexity(description);
+  console.log('\n🧠 CLASSIFICAÇÃO DE COMPLEXIDADE');
+  console.log('═══════════════════════════════════════');
+  console.log(`  Descricao:  ${description}`);
+  console.log(`  Nível:      ${r.level.toUpperCase()}`);
+  console.log(`  Score:      ${r.score}`);
+  console.log(`  Sinais:     alta=${r.signals.highHits} baixa=${r.signals.lowHits} tamanho=${r.signals.sizeScore} (${r.signals.wordCount} palavras, ${r.signals.requirementCount} requisitos, sequência=${r.signals.hasSequence})`);
+  console.log('═══════════════════════════════════════');
+}
+
 // ---------------------------------------------------------------------------
 // MODALITY STATUS — detecta online/standby de cada modalidade (probe real)
 // ---------------------------------------------------------------------------
@@ -1116,8 +1136,14 @@ async function main() {
       await cmdRun(arg, {
         model: process.argv.find(a => a.startsWith('--model='))?.split('=')[1] || process.argv.find((a, i) => a === '--model' && process.argv[i + 1]) ? process.argv[process.argv.indexOf('--model') + 1] : null,
         dryRun: process.argv.includes('--dry-run'),
+        complexity: process.argv.find(a => a.startsWith('--complexity='))?.split('=')[1] || (process.argv.includes('--complexity') ? process.argv[process.argv.indexOf('--complexity') + 1] : null),
         excludeModels: null
       });
+      break;
+
+    case 'complexity':
+      if (arg) cmdComplexityDryRun(arg);
+      else console.log('Uso: hec complexity <descricao-do-pedido>');
       break;
 
     case 'embed':

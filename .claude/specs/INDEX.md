@@ -11,6 +11,7 @@
 
 | Spec | Slug | Next immediate step / Próximo passo imediato | Owner |
 |------|------|----------------------------------------------|-------|
+| Roteamento por complexidade | `hec-harness-engineering-creator::complexity-routing` | T9/T10: commit+push + atualizar skill | orchestrator |
 | GitHub template setup | `hec-harness-engineering-creator::github-setup` | User runs `scripts\publish-to-github.ps1` (after installing git + gh + `gh auth login`) | user |
 | Forge protocol | `hec-harness-engineering-creator::forge-protocol` | Validar manualmente `/create-harness` faz as 7 perguntas e `harness-forge` recusa sem respostas | orchestrator |
 

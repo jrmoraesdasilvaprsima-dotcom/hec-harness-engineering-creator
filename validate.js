@@ -34,6 +34,19 @@ const GOLDEN_MODALITY = [
   { expected: 'web-fetch',  task: 'extrair o conteudo dessa url' },
 ];
 
+const GOLDEN_COMPLEXITY = [
+  { expected: 'low',  task: 'criar uma função que soma dois números' },
+  { expected: 'low',  task: 'formatar uma lista de nomes em maiúsculas' },
+  { expected: 'low',  task: 'um exemplo de hello world em python' },
+  { expected: 'low',  task: 'escrever um script de backup' },
+  { expected: 'low',  task: 'renomear variáveis para snake_case' },
+  { expected: 'high', task: 'refatorar a arquitetura de microsserviços para concorrência e consistência transacional' },
+  { expected: 'high', task: 'implementar sistema distribuído com fila de mensagens e replicação de banco' },
+  { expected: 'high', task: 'debugar race condition e memory leak em produção' },
+  { expected: 'high', task: 'migrar monólito legado para microsserviços com autenticação OAuth' },
+  { expected: 'high', task: 'otimizar a performance do algoritmo de ordenação' },
+];
+
 let pass = 0;
 let fail = 0;
 
@@ -59,11 +72,23 @@ for (const g of GOLDEN_MODALITY) {
 }
 console.log(`  → ${mpass}/${GOLDEN_MODALITY.length} acertos`);
 
-pass += mpass;
-fail += mfail;
+console.log('\n🧪 VALIDACAO HEC — Classificacao de COMPLEXIDADE (golden set)');
+console.log('═══════════════════════════════════════════════');
+let cpass = 0;
+let cfail = 0;
+for (const g of GOLDEN_COMPLEXITY) {
+  const got = routing.classifyComplexity(g.task).level;
+  const ok = got === g.expected;
+  if (ok) cpass++; else cfail++;
+  console.log(`  ${ok ? '✅' : '❌'} esperado=${g.expected.padEnd(6)} obtido=${got.padEnd(6)} | ${g.task}`);
+}
+console.log(`  → ${cpass}/${GOLDEN_COMPLEXITY.length} acertos`);
+
+pass += mpass + cpass;
+fail += mfail + cfail;
 
 console.log('═══════════════════════════════════════════════');
-console.log(`  Resultado geral: ${pass}/${GOLDEN_CATEGORY.length + GOLDEN_MODALITY.length} acertos`);
+console.log(`  Resultado geral: ${pass}/${GOLDEN_CATEGORY.length + GOLDEN_MODALITY.length + GOLDEN_COMPLEXITY.length} acertos`);
 
 if (process.argv.includes('--e2e')) {
   console.log('\n🚀 VALIDACAO E2E — execucao real (chat)');
