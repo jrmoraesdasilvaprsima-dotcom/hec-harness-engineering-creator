@@ -32,10 +32,10 @@ describe('routing.js — getFallbackChain() (G1 fallback automático)', () => {
     assert.ok(chain.includes(catDef.fallbackModel), 'chain should include category fallbackModel');
   });
 
-  it('should return the combo first in combo mode', () => {
+  it('should return the complexity combo first in combo mode', () => {
     const { chain, category } = routing.getFallbackChain('calcular a derivada', { useCombos: true });
     assert.strictEqual(category, 'reasoning');
-    assert.strictEqual(chain[0], 'reasoning', 'combo must be first');
+    assert.strictEqual(chain[0], 'reasoning-low', 'combo (complexity low) must be first');
     assert.strictEqual(new Set(chain).size, chain.length, 'deduplicated');
   });
 });
