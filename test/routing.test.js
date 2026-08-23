@@ -15,6 +15,16 @@ describe('routing.js — classifyTask()', () => {
     assert.strictEqual(routing.classifyTask('Analisar dados de performance'), 'analysis');
   });
 
+  it('should classify basic arithmetic as reasoning', () => {
+    assert.strictEqual(routing.classifyTask('quanto é 2 mais 2'), 'reasoning');
+    assert.strictEqual(routing.classifyTask('somar 5 e 3'), 'reasoning');
+    assert.strictEqual(routing.classifyTask('2 + 2'), 'reasoning');
+    assert.strictEqual(routing.classifyTask('quanto é 15 dividido por 3'), 'reasoning');
+    assert.strictEqual(routing.classifyTask('calcular 10 vezes 5'), 'reasoning');
+    assert.strictEqual(routing.classifyTask('subtrair 8 de 20'), 'reasoning');
+    assert.strictEqual(routing.classifyTask('qual é 7 multiplicado por 6'), 'reasoning');
+  });
+
   it('should classify code tasks', () => {
     assert.strictEqual(routing.classifyTask('Refatorar função de login'), 'code');
     assert.strictEqual(routing.classifyTask('Implementar endpoint REST'), 'code');
