@@ -1,6 +1,6 @@
 # Spec: complexity-routing
 
-**Status:** `review`
+**Status:** `done`
 **Slug:** `hec-harness-engineering-creator::complexity-routing`
 **Sprint:** backlog
 **Created / Criado em:** 2026-08-23
@@ -158,8 +158,8 @@ nunca em paralelo — o gateway é single-thread e filas de 219 requests o trava
 - [x] T6 — `validate.js`: golden set de complexidade (10 casos).
 - [x] T7 — Criar combos `code-low`/`code-high` no 9router.
 - [x] T8 — Testes escritos e passando (`npm run test` 140/140 + `node validate.js` 23/23).
-- [ ] T9 — Atualizar `INDEX.md` + skill `ai-model-routing` (seção complexidade).
-- [ ] T10 — Commit + push (Conventional Commits).
+- [x] T9 — Atualizar `INDEX.md` + skill `ai-model-routing` (seção complexidade).
+- [x] T10 — Commit + push (Conventional Commits, `db1c682`).
 
 ---
 
