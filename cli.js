@@ -326,6 +326,94 @@ async function cmdRun(description, options = {}) {
   }
 }
 
+// ─── STT (spec: modalidade stt — multipart) ─────────────────────────────────
+// Faz upload multipart de um arquivo de áudio para /v1/audio/transcriptions.
+// Usa boundary manual (sem dependência externa — Node sem FormData nativo).
+async function callStt(filePath) {
+  const http = require('http');
+  const https = require('https');
+  const fs = require('fs');
+  const executor = require('./lib/executor');
+  const model = process.env.HEC_STT_MODEL || 'groq/whisper-large-v3-turbo';
+
+  const abs = path.resolve(filePath);
+  if (!fs.existsSync(abs)) throw new Error(`Arquivo não encontrado: ${abs}`);
+  const fileBuf = fs.readFileSync(abs);
+
+  const boundary = '----hec-stt-' + Date.now();
+  const parts = [
+    `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n${model}\r\n`,
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${path.basename(abs)}"\r\nContent-Type: application/octet-stream\r\n\r\n`
+  ];
+  const tail = `\r\n--${boundary}--\r\n`;
+  const body = Buffer.concat([Buffer.from(parts[0]), Buffer.from(parts[1]), fileBuf, Buffer.from(tail)]);
+
+  const target = executor.parseExecutorUrl();
+  const client = target.protocol === 'https' ? https : http;
+  const authHeader = executor.getExecutorApiKey() ? { 'Authorization': 'Bearer ' + executor.getExecutorApiKey() } : {};
+
+  return new Promise((resolve, reject) => {
+    const req = client.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: target.path + '/audio/transcriptions',
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        'Content-Length': body.length,
+        ...authHeader
+      },
+      timeout: 120000
+    }, (res) => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const data = Buffer.concat(chunks).toString('utf-8');
+        if (res.statusCode >= 400) {
+          reject(new Error(`HTTP ${res.statusCode}: ${data.substring(0, 200)}`));
+          return;
+        }
+        try {
+          const parsed = JSON.parse(data);
+          const text = parsed.text || parsed.data?.text || '';
+          resolve({ success: true, content: text || data, raw: parsed });
+        } catch (_e) {
+          resolve({ success: true, content: data.substring(0, 500), raw: data });
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('Timeout (120s)')); });
+    req.write(body);
+    req.end();
+  });
+}
+
+async function cmdStt(filePath) {
+  if (!filePath) {
+    console.error('❌ Uso: hec stt <arquivo-de-audio>');
+    console.error('   Ex.: hec stt gravacao.mp3   (wav/mp3/flac/m4a)');
+    process.exit(1);
+  }
+  console.log('\n🎙️ TRANSCRIÇÃO (STT)');
+  console.log('═══════════════════════════════════════');
+  console.log(`  Arquivo:  ${filePath}`);
+  console.log(`  Modelo:   ${process.env.HEC_STT_MODEL || 'groq/whisper-large-v3-turbo'}`);
+  console.log('───────────────────────────────────────');
+  const startTime = Date.now();
+  try {
+    const result = await callStt(filePath);
+    const latencyMs = Date.now() - startTime;
+    console.log(`  Status:   ${result.success ? '✅ Sucesso' : '❌ Falha'}`);
+    console.log(`  Latencia: ${latencyMs}ms`);
+    console.log(`\n  Transcrição:\n  ${result.content}`);
+    console.log('═══════════════════════════════════════\n');
+  } catch (err) {
+    console.error(`  ❌ Erro: ${err.message}`);
+    console.log('═══════════════════════════════════════\n');
+  }
+}
+
 // ─── Multi-modalidade (Fase 1) ───────────────────────────────────────────────
 // Roteia pedidos não-texto (image/video/tts/stt/embedding/web-search/web-fetch)
 // para o endpoint correto do gateway. Modelos default por modalidade são
@@ -1070,10 +1158,13 @@ async function probeModality(modalityName) {
   const https = require('https');
   const executor = require('./lib/executor');
 
-  // Modalidades que não são testáveis com chamada JSON mínima → sempre standby
-  // (video é async submit+poll; stt exige arquivo multipart).
-  if (modalityName === 'video' || modalityName === 'stt') {
-    return { online: false, detail: 'requer fluxo especial (arquivo/async)' };
+  // STT: probe real via multipart (WAV silencioso de 0.1s em memória).
+  if (modalityName === 'stt') {
+    return probeStt();
+  }
+  // Vídeo: sem backend free/noAuth — permanece standby por design.
+  if (modalityName === 'video') {
+    return { online: false, detail: 'sem provedor free' };
   }
 
   const probe = buildProbePayload(modalityName);
@@ -1106,6 +1197,56 @@ async function probeModality(modalityName) {
     req.on('error', () => resolve({ online: false, detail: 'sem conexão' }));
     req.on('timeout', () => { req.destroy(); resolve({ online: false, detail: 'timeout' }); });
     req.write(payload);
+    req.end();
+  });
+}
+
+// Probe STT real: envia um WAV silencioso de 0.1s via multipart.
+function probeStt() {
+  const http = require('http');
+  const https = require('https');
+  const executor = require('./lib/executor');
+  const model = process.env.HEC_STT_MODEL || 'groq/whisper-large-v3-turbo';
+
+  // WAV PCM 16-bit mono 16kHz, 0.1s de silêncio (1600 samples)
+  const sampleCount = 1600;
+  const wavBuf = Buffer.alloc(44 + sampleCount * 2);
+  wavBuf.write('RIFF', 0); wavBuf.writeUInt32LE(36 + sampleCount * 2, 4); wavBuf.write('WAVE', 8);
+  wavBuf.write('fmt ', 12); wavBuf.writeUInt32LE(16, 16); wavBuf.writeUInt16LE(1, 20);
+  wavBuf.writeUInt16LE(1, 22); wavBuf.writeUInt32LE(16000, 24); wavBuf.writeUInt32LE(32000, 28);
+  wavBuf.writeUInt16LE(2, 32); wavBuf.writeUInt16LE(16, 34);
+  wavBuf.write('data', 36); wavBuf.writeUInt32LE(sampleCount * 2, 40);
+  // silêncio = zeros (já é o default)
+
+  const boundary = '----hec-probe-' + Date.now();
+  const pre = `--${boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n${model}\r\n` +
+    `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="probe.wav"\r\nContent-Type: audio/wav\r\n\r\n`;
+  const tail = `\r\n--${boundary}--\r\n`;
+  const body = Buffer.concat([Buffer.from(pre), wavBuf, Buffer.from(tail)]);
+
+  const target = executor.parseExecutorUrl();
+  const client = target.protocol === 'https' ? https : http;
+  const authHeader = executor.getExecutorApiKey() ? { 'Authorization': 'Bearer ' + executor.getExecutorApiKey() } : {};
+
+  return new Promise((resolve) => {
+    const req = client.request({
+      hostname: target.hostname,
+      port: target.port,
+      path: target.path + '/audio/transcriptions',
+      method: 'POST',
+      headers: {
+        'Content-Type': `multipart/form-data; boundary=${boundary}`,
+        'Content-Length': body.length,
+        ...authHeader
+      },
+      timeout: 30000
+    }, (res) => {
+      res.resume();
+      res.on('end', () => resolve({ online: res.statusCode < 400, detail: `HTTP ${res.statusCode}` }));
+    });
+    req.on('error', () => resolve({ online: false, detail: 'sem conexão' }));
+    req.on('timeout', () => { req.destroy(); resolve({ online: false, detail: 'timeout' }); });
+    req.write(body);
     req.end();
   });
 }
@@ -1161,6 +1302,10 @@ async function main() {
 
     case 'embed':
       await cmdEmbed(arg);
+      break;
+
+    case 'stt':
+      await cmdStt(arg);
       break;
 
     case 'modality':
