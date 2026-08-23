@@ -331,7 +331,7 @@ async function cmdRun(description, options = {}) {
 // para o endpoint correto do gateway. Modelos default por modalidade são
 // configuráveis via env HEC_<MODALITY>_MODEL (ex.: HEC_EMBEDDING_MODEL).
 const DEFAULT_MODALITY_MODELS = {
-  image:      process.env.HEC_IMAGE_MODEL || 'gemini/gemini-3-pro-image-preview',
+  image:      process.env.HEC_IMAGE_MODEL || 'cx/gpt-5.5-image',
   video:      process.env.HEC_VIDEO_MODEL || 'xai/grok-imagine-video',
   tts:        process.env.HEC_TTS_MODEL || 'edge-tts/pt-BR-AntonioNeural',
   stt:        process.env.HEC_STT_MODEL || 'groq/whisper-large-v3-turbo',
@@ -488,9 +488,19 @@ function callModality(endpoint, payloadObj) {
       }
       try {
         const parsed = JSON.parse(data);
+        // Resposta de imagem como b64_json → decodifica e salva em arquivo (não despeja base64)
+        if (parsed.data?.[0]?.b64_json) {
+          const fs = require('fs');
+          const b64 = parsed.data[0].b64_json;
+          const buf2 = Buffer.from(b64, 'base64');
+          const isSvg = buf2.slice(0, 200).toString('utf-8').includes('<svg');
+          const ext = isSvg ? 'svg' : 'png';
+          const outPath = path.join(process.cwd(), `hec_image_${Date.now()}.${ext}`);
+          fs.writeFileSync(outPath, buf2);
+          return { success: true, content: `(imagem salva em ${outPath}, ${buf2.length} bytes)`, raw: { image: true, path: outPath, bytes: buf2.length } };
+        }
         // Formata a resposta conforme a modalidade (cada endpoint tem shape próprio)
         const content = parsed.data?.[0]?.url
-          || parsed.data?.[0]?.b64_json
           || parsed.data?.[0]?.embedding
           || parsed.results
           || parsed.content
@@ -1075,13 +1085,16 @@ async function probeModality(modalityName) {
 
   return new Promise((resolve) => {
     const payload = JSON.stringify(probe.body);
+    // image/video são lentos (~20-30s); os demais são rápidos. Timeout maior para não
+    // marcar falsamente como standby.
+    const probeTimeout = (probe.endpoint === '/images/generations' || probe.endpoint === '/videos/generations') ? 60000 : 20000;
     const req = client.request({
       hostname: target.hostname,
       port: target.port,
       path: target.path + probe.endpoint,
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeader, 'Content-Length': Buffer.byteLength(payload) },
-      timeout: 20000
+      timeout: probeTimeout
     }, (res) => {
       let data = '';
       res.on('data', c => data += c);
@@ -1103,7 +1116,7 @@ function buildProbePayload(modalityName) {
     case 'chat':
       return { endpoint: '/chat/completions', body: { model: 'kr/deepseek-3.2', messages: [{ role: 'user', content: 'ok' }], max_tokens: 5, stream: false } };
     case 'image':
-      return { endpoint: '/images/generations', body: { model: DEFAULT_MODALITY_MODELS.image, prompt: 'test', n: 1 } };
+      return { endpoint: '/images/generations', body: { model: DEFAULT_MODALITY_MODELS.image, prompt: 'a simple red circle on white background', n: 1 } };
     case 'tts':
       return { endpoint: '/audio/speech', body: { model: DEFAULT_MODALITY_MODELS.tts, input: 'test' } };
     case 'embedding':
